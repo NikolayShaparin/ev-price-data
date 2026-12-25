@@ -5,7 +5,7 @@ The dataset is a set of static JSON files (UTF-8, no byte order mark) below one 
 | Path | Content |
 |---|---|
 | `index.json` | Existing tiles with their hashes, sources with credits |
-| `all/9/<x>/<y>.json` | Every site in this map tile, with and without price |
+| `all/10/<x>/<y>.json` | Every site in this map tile, with and without price |
 | `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
 
 All prices are ad-hoc prices, i.e. for paying without a contract, and include VAT.
@@ -19,6 +19,7 @@ x = floor(n * (lon / pi + 1) / 2)
 y = floor(n * (1 - asinh(tan(lat)) / pi) / 2)
 ```
 
+- A result below 0 counts as 0, and one above `n - 1` as `n - 1`. This concerns only positions at longitude 180 or beyond about 85° north or south.
 - A site is in exactly one `all` tile, determined by its published `lat` and `lon`.
 - A site in a `fast` tile has the same record as in its `all` tile, including its slow classes. Only the values of `tariff` differ, because they are positions in the tariff list of the respective file.
 - A site has no ID. The combination of `lat`, `lon` and `operator` (ignoring case) is unique within a layer.
@@ -128,7 +129,7 @@ Weekday and time are those of the calendar in the site's time zone. A window nev
 
 ### Example
 
-`all/9/272/177.json` with three invented sites. The first has fast points with a price that is higher on weekdays from 08:00 to 20:00, and slow points with a starting fee and a blocking fee after four hours that applies in the daytime. The second has no known price. The third costs at least 1.00 per session, 0.05 per minute while charging, and 0.20 per minute while not charging after half an hour, billed in blocks of 15 minutes. The published files contain no line breaks or indentation.
+`all/10/544/355.json` with three invented sites. The first has fast points with a price that is higher on weekdays from 08:00 to 20:00, and slow points with a starting fee and a blocking fee after four hours that applies in the daytime. The second has no known price. The third costs at least 1.00 per session, 0.05 per minute while charging, and 0.20 per minute while not charging after half an hour, billed in blocks of 15 minutes. The published files contain no line breaks or indentation.
 
 ```json
 {
@@ -272,7 +273,7 @@ Weekday and time are those of the calendar in the site's time zone. A window nev
 | `schema` | integer | Version of this format; the same in all files | Never |
 | `created` | string | Moment at which the dataset was created | Never |
 | `licence` | string | SPDX identifier of the dataset's licence | Never |
-| `licenceUrl` | string | Text of that licence | Never |
+| `licenceUrl` | string | Text of that licence | No link is known |
 | `tiles` | object | Path of each existing tile file, and the hash of its content | Never |
 | `sources` | object | Key of each source that occurs in the tiles, and its description | Never |
 
@@ -289,6 +290,7 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
 | `credit` | string | Credit that must be shown | Never |
 | `licence` | string | Name or SPDX identifier of the licence | Never |
 | `licenceUrl` | string | Text or statement of the terms | No link is known |
+| `changes` | string | Note in English that and how the data was changed. Must be shown or linked together with the credit | Never |
 | `updated` | string | Moment to which the source's data refers. It stays unchanged while an earlier result is used again | Never |
 | `points` | integer | Charging points from this source | Never |
 | `pricedPoints` | integer | Those among them with a tariff | Never |
@@ -302,7 +304,7 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
   "licence": "ODbL-1.0",
   "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
   "tiles": {
-    "all/9/272/177.json": "5f0c1d7a92be4438",
+    "all/10/544/355.json": "5f0c1d7a92be4438",
     "fast/6/34/22.json": "c83a60e1b7f52d09"
   },
   "sources": {
@@ -311,9 +313,10 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
       "credit": "Example Energie, MobiData BW",
       "licence": "CC-BY-4.0",
       "licenceUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "changes": "Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out.",
       "updated": "2026-12-25T02:40:00Z",
-      "points": 5,
-      "pricedPoints": 3
+      "points": 6,
+      "pricedPoints": 4
     }
   }
 }

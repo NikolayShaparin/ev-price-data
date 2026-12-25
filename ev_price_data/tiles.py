@@ -35,7 +35,7 @@ def to_json(document: Record) -> bytes:
 
 
 def _site(site: Site, default_zone: str, tariffs: dict[Tariff, int]) -> Record:
-    return _without_none(
+    return without_none(
         lat=site.latitude,
         lon=site.longitude,
         country=site.country,
@@ -49,19 +49,19 @@ def _site(site: Site, default_zone: str, tariffs: dict[Tariff, int]) -> Record:
 def _power_class(power_class: PowerClass, tariffs: dict[Tariff, int]) -> Record:
     power = power_class.power_kw
     tariff = power_class.tariff
-    return _without_none(
+    return without_none(
         kw=int(power) if power is not None and power.is_integer() else power,
         current=power_class.current,
         points=power_class.points,
         tariff=None if tariff is None else tariffs.setdefault(tariff, len(tariffs)),
         source=power_class.source_key,
-        updated=_timestamp(power_class.updated),
+        updated=timestamp(power_class.updated),
         ids=list(power_class.point_ids) or None,
     )
 
 
 def _tariff(tariff: Tariff) -> Record:
-    return _without_none(
+    return without_none(
         currency=tariff.currency,
         prices=[_price(price) for price in tariff.prices],
         fees=[_fee(fee) for fee in tariff.fees] or None,
@@ -80,12 +80,12 @@ def _fee(fee: Fee) -> Record:
 
 def _window(window: Window) -> Record:
     always = Window()
-    return _without_none(
+    return without_none(
         days=window.days if window.days != always.days else None,
         start=window.start if window.start != always.start else None,
         end=window.end if window.end != always.end else None,
-        validFrom=_timestamp(window.valid_from),
-        validUntil=_timestamp(window.valid_until),
+        validFrom=timestamp(window.valid_from),
+        validUntil=timestamp(window.valid_until),
     )
 
 
@@ -93,9 +93,9 @@ def _millionths(amount: Decimal) -> int:
     return int(amount * 1_000_000)
 
 
-def _timestamp(moment: datetime | None) -> str | None:
+def timestamp(moment: datetime | None) -> str | None:
     return None if moment is None else moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _without_none(**fields: Any) -> Record:
+def without_none(**fields: Any) -> Record:
     return {key: value for key, value in fields.items() if value is not None}
