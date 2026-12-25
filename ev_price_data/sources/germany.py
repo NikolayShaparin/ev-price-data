@@ -1,0 +1,569 @@
+"""Germany: OCPDB of MobiData BW, through its OCPI 3.0 interface.
+
+Reads tariffs, tariff associations and the locations of enabled sub-sources one page at a time.
+Requests with `offset` or `limit` >= 500 are rate-limited by the server, so `download_files` pauses
+between pages and waits after HTTP 429.
+"""
+
+import json
+import math
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
+from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from .. import ocpi
+from ..download import TIMEOUT_SECONDS, USER_AGENT, DownloadError
+from ..model import (
+    ChargingPoint,
+    ComponentKind,
+    Conditions,
+    Current,
+    PriceComponent,
+    RawTariff,
+    TariffUse,
+    Tax,
+)
+
+SOURCE = "ocpdb"
+BASE_URL = "https://api.mobidata-bw.de/ocpdb/api/ocpi/3.0"
+PAGE_SIZE = 1000
+PAGE_PAUSE_SECONDS = 60
+RATE_LIMIT_PAUSE_SECONDS = 600
+"""Minimum wait after HTTP 429, matching the server's bulk-request limit."""
+MAX_ATTEMPTS = 4
+
+ENABLED_SUB_SOURCES: tuple[str, ...] = (
+    # Preferred over datex2_e_clearing_net, which is +0.02 EUR/kWh net higher on shared EVSEs.
+    "datex2_ecomovement",
+    "datex2_chargecloud",
+    "datex2_enbw",
+    "datex2_smatrics",
+    "datex2_ewe",
+    "datex2_inergia",
+    "datex2_taubert",
+    "datex2_wirelane",
+    # Kept in vat.EXCLUDED_SUB_SOURCES until DEGFX/DEMBL/DEMBT and AC/DC pairs are decided.
+    "datex2_e_clearing_net",
+)
+"""Enabled sub-sources in deduplication preference order (first wins).
+
+Excluded on purpose: datex2_tesla (Tesla), datex2_eulektro and datex2_midorion (NO_LICENSE),
+eaaze_pbw, heilbronn_neckarbogen and ochp_albwerk (no publisher licence), opendata_swiss (read
+directly by sources/switzerland.py outside ODbL), and bnetza_api (register without tariffs).
+"""
+
+_MAX_PAGES = 200
+_PLAUSIBLE_KW = (1, 2000)
+_NOT_IN_USE = {"REMOVED", "PLANNED"}
+_GERMANY = {"DEU", "DE"}
+_CHUNK = 1 << 20
+_UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
+"""Makes the price of a point unknown, whatever other tariffs it has."""
+
+
+class _Skip(Exception):
+    """The point cannot be used, for the reason given."""
+
+
+@dataclass(frozen=True)
+class _Tariff:
+    tariff: RawTariff
+    updated: datetime | None
+
+
+@dataclass(frozen=True)
+class _Association:
+    tariff_id: str
+    use: TariffUse
+    valid_from: datetime | None
+    valid_until: datetime | None
+    updated: datetime | None
+
+
+type _Key = tuple[str, str]
+"""Sub-source and internal ID (tariff ID or EVSE UID)."""
+
+
+def download_files(
+    directory: Path,
+    *,
+    sub_sources: Sequence[str] = ENABLED_SUB_SOURCES,
+    pause_seconds: float = PAGE_PAUSE_SECONDS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[list[Path], list[Path], dict[str, list[Path]]]:
+    """Downloads tariffs, tariff associations and each sub-source's locations strictly sequentially.
+
+    Returns `(tariff_pages, association_pages, location_pages_by_sub_source)`.
+    """
+    tariffs = _download_pages("tariffs", "tariffs", "", directory, pause_seconds=pause_seconds, sleep=sleep)
+    associations = _download_pages(
+        "tariff-associations", "tariff-associations", "", directory, pause_seconds=pause_seconds, sleep=sleep
+    )
+    locations = {
+        sub_source: _download_pages(
+            "locations",
+            f"locations-{sub_source}",
+            f"&source_uid={sub_source}",
+            directory,
+            pause_seconds=pause_seconds,
+            sleep=sleep,
+        )
+        for sub_source in sub_sources
+    }
+    return tariffs, associations, locations
+
+
+def _download_pages(
+    endpoint: str,
+    prefix: str,
+    query: str,
+    directory: Path,
+    *,
+    pause_seconds: float,
+    sleep: Callable[[float], None],
+) -> list[Path]:
+    pages: list[Path] = []
+    offset: int | None = 0
+    for _ in range(_MAX_PAGES):
+        if offset is None:
+            return pages
+        path = directory / f"{prefix}-{offset:07d}.json"
+        _download_page(f"{BASE_URL}/{endpoint}?limit={PAGE_SIZE}&offset={offset}{query}", path, sleep=sleep)
+        payload = _payload(path)
+        items = payload["items"]
+        pages.append(path)
+        next_offset = payload.get("next_offset")
+        if not items or not isinstance(next_offset, int) or isinstance(next_offset, bool) or next_offset <= offset:
+            if pause_seconds:
+                sleep(pause_seconds)
+            return pages
+        offset = next_offset
+        if pause_seconds:
+            sleep(pause_seconds)
+    raise ValueError(f"More than {_MAX_PAGES} pages: {prefix}")
+
+
+def _download_page(url: str, target: Path, *, sleep: Callable[[float], None]) -> None:
+    part = target.with_name(target.name + ".part")
+    try:
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                _fetch(url, part)
+            except HTTPError as error:
+                error.close()
+                if error.code != 429 and error.code < 500:
+                    raise DownloadError(f"{url}: status {error.code}") from error
+                pause = _requested_pause(error.headers.get("Retry-After"))
+                if error.code == 429:
+                    pause = max(pause or 0.0, RATE_LIMIT_PAUSE_SECONDS)
+                problem: Exception = error
+            except (OSError, HTTPException) as error:
+                pause, problem = None, error
+            else:
+                part.replace(target)
+                return
+            if pause is None:
+                pause = 5 * 2 ** (attempt - 1)
+            if attempt == MAX_ATTEMPTS:
+                raise DownloadError(f"{url}: {problem} (attempt {attempt})") from problem
+            sleep(pause)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _fetch(url: str, target: Path) -> None:
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urlopen(request, timeout=TIMEOUT_SECONDS) as response, target.open("wb") as file:
+        size = 0
+        while chunk := response.read(_CHUNK):
+            file.write(chunk)
+            size += len(chunk)
+        expected = response.headers.get("Content-Length")
+        if expected is not None and size != int(expected):
+            raise ConnectionError(f"{size} of {expected} bytes received")
+
+
+def _requested_pause(retry_after: str | None) -> float | None:
+    if retry_after is None:
+        return None
+    if retry_after.strip().isdecimal():
+        return float(int(retry_after))
+    try:
+        moment = parsedate_to_datetime(retry_after)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return max(0.0, (moment - datetime.now(UTC)).total_seconds())
+
+
+def read_points(
+    tariffs: Sequence[Path],
+    associations: Sequence[Path],
+    locations_by_source: Mapping[str, Sequence[Path]],
+    problems: Counter[str],
+) -> Iterator[ChargingPoint]:
+    """All usable German charging points from the given sub-sources, in mapping order.
+
+    Sub-source ordering matters for downstream deduplication: pass `datex2_ecomovement` before
+    `datex2_e_clearing_net`. Duplicate EVSE IDs within the same sub-source keep the newest entry.
+    """
+    enabled = set(locations_by_source)
+    by_tariff = _tariffs((item for path in tariffs for item in _items(path)), enabled, problems)
+    by_evse = _associations((item for path in associations for item in _items(path)), enabled, problems)
+    for sub_source, paths in locations_by_source.items():
+        yield from _read_sub_source(sub_source, paths, by_tariff, by_evse, problems)
+
+
+def _read_sub_source(
+    sub_source: str,
+    paths: Sequence[Path],
+    by_tariff: Mapping[_Key, _Tariff],
+    by_evse: Mapping[_Key, list[_Association]],
+    problems: Counter[str],
+) -> Iterator[ChargingPoint]:
+    points: list[ChargingPoint] = []
+    newest: dict[str, tuple[datetime, int]] = {}
+    seen_locations: set[str] = set()
+    for path in paths:
+        for location in _items(path):
+            if not isinstance(location, dict):
+                problems["location: unreadable"] += 1
+                continue
+            loc_id = _text(location.get("id"))
+            if loc_id is not None:
+                if loc_id in seen_locations:
+                    problems["location: listed twice"] += 1
+                    continue
+                seen_locations.add(loc_id)
+            for evse in _evses(location, problems):
+                try:
+                    point = _point(sub_source, location, evse, by_tariff, by_evse, problems)
+                except _Skip as reason:
+                    problems[str(reason)] += 1
+                    continue
+                if point.matching_id is not None:
+                    changed = _moment(evse.get("last_updated")) or datetime.min.replace(tzinfo=UTC)
+                    previous = newest.get(point.matching_id)
+                    if previous is not None:
+                        problems["point: EVSE ID occurs twice"] += 1
+                    if previous is None or changed > previous[0]:
+                        newest[point.matching_id] = changed, len(points)
+                points.append(point)
+    for index, point in enumerate(points):
+        if point.matching_id is None or newest[point.matching_id][1] == index:
+            yield point
+
+
+def _payload(path: Path) -> Mapping[str, Any]:
+    with path.open("rb") as file:
+        payload = json.load(file, parse_float=Decimal)
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        raise ValueError(f"No list of items: {path.name}")
+    return payload
+
+
+def _items(path: Path) -> list[Any]:
+    return _payload(path)["items"]
+
+
+def _evses(location: Mapping[str, Any], problems: Counter[str]) -> list[Any]:
+    pools = location.get("charging_pool")
+    if not isinstance(pools, list):
+        problems["location: unreadable"] += 1
+        return []
+    result: list[Any] = []
+    for pool in pools:
+        if not isinstance(pool, dict) or not isinstance(pool.get("evses") or [], list):
+            problems["location: unreadable"] += 1
+            continue
+        result.extend(pool.get("evses") or [])
+    return result
+
+
+def _point(
+    sub_source: str,
+    location: Mapping[str, Any],
+    evse: Any,
+    by_tariff: Mapping[_Key, _Tariff],
+    by_evse: Mapping[_Key, list[_Association]],
+    problems: Counter[str],
+) -> ChargingPoint:
+    if not isinstance(evse, dict):
+        raise _Skip("point: unreadable")
+    if location.get("publish") is not True:
+        raise _Skip("point: not for publication")
+    if evse.get("status") in _NOT_IN_USE:
+        raise _Skip("point: removed or planned")
+    country = _text(location.get("country"))
+    if country is not None and country.upper() not in _GERMANY:
+        raise _Skip("point: position not in Germany")
+    latitude, longitude = _position(location.get("coordinates"))
+    connectors = [c for c in evse.get("connectors") or [] if isinstance(c, dict)]
+    power, current = _power_and_current(connectors)
+    uid = _text(evse.get("uid"))
+    used, updated = _tariffs_of(sub_source, uid, by_tariff, by_evse, problems)
+    operator = location.get("operator") if isinstance(location.get("operator"), dict) else {}
+    return ChargingPoint(
+        source=SOURCE,
+        sub_source=sub_source,
+        country="DE",
+        time_zone="Europe/Berlin",
+        latitude=latitude,
+        longitude=longitude,
+        point_id=uid,
+        evse_id=_text(evse.get("evse_id")),
+        operator=_text(operator.get("name")),
+        party=_party(operator.get("emobility_uid")),
+        site_name=_text(location.get("name")),
+        power_kw=power,
+        current=current,
+        updated=updated or _moment(evse.get("last_updated")),
+        tariffs=used,
+    )
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _party(raw: Any) -> str | None:
+    text = _text(raw)
+    if text is None:
+        return None
+    if "*" not in text and len(text) >= 5 and text[:2].isascii() and text[:2].isalpha():
+        return f"{text[:2].upper()}*{text[2:].upper()}"
+    return text
+
+
+def _position(coordinates: Any) -> tuple[float, float]:
+    try:
+        latitude, longitude = float(coordinates["latitude"]), float(coordinates["longitude"])
+    except (KeyError, TypeError, ValueError) as error:
+        raise _Skip("point: unreadable position") from error
+    if not (math.isfinite(latitude) and math.isfinite(longitude)):
+        raise _Skip("point: unreadable position")
+    return latitude, longitude
+
+
+def _power_and_current(connectors: Iterable[Mapping[str, Any]]) -> tuple[float | None, Current | None]:
+    options = [(_power(c), _current(c.get("power_type"))) for c in connectors]
+    return max(options, key=lambda option: option[0] or 0, default=(None, None))
+
+
+def _power(connector: Mapping[str, Any]) -> float | None:
+    """In kW. OCPDB reports `max_electric_power` in watts."""
+    volts, amperes = ocpi.number(connector.get("max_voltage")), ocpi.number(connector.get("max_amperage"))
+    calculated = None
+    if volts is not None and amperes is not None:
+        phases = {"AC_2_PHASE": 2, "AC_2_PHASE_SPLIT": 2, "AC_3_PHASE": 3}.get(str(connector.get("power_type")), 1)
+        factor = math.sqrt(phases) if phases == 3 and volts >= 380 else phases
+        calculated = float(volts * amperes) * factor
+    stated = ocpi.number(connector.get("max_electric_power"))
+    for watts in (stated, calculated):
+        if watts is not None and _PLAUSIBLE_KW[0] <= float(watts) / 1000 <= _PLAUSIBLE_KW[1]:
+            return float(watts) / 1000
+    return None
+
+
+def _current(power_type: Any) -> Current | None:
+    text = str(power_type)
+    return Current.DC if text == "DC" else Current.AC if text.startswith("AC_") else None
+
+
+def _tariffs_of(
+    sub_source: str,
+    evse_uid: str | None,
+    by_tariff: Mapping[_Key, _Tariff],
+    by_evse: Mapping[_Key, list[_Association]],
+    problems: Counter[str],
+) -> tuple[tuple[RawTariff, ...], datetime | None]:
+    if evse_uid is None:
+        return (), None
+    associations = by_evse.get((sub_source, evse_uid), ())
+    if not associations:
+        return (), None
+    found: dict[RawTariff, list[datetime]] = defaultdict(list)
+    for association in associations:
+        entry = by_tariff.get((sub_source, association.tariff_id))
+        if entry is None:
+            problems["tariff: ID not in the list"] += 1
+            found[_UNKNOWN_TARIFF]
+            continue
+        tariff = replace(
+            entry.tariff,
+            use=association.use if association.use is not TariffUse.UNSTATED else entry.tariff.use,
+            valid_from=_later(entry.tariff.valid_from, association.valid_from),
+            valid_until=_earlier(entry.tariff.valid_until, association.valid_until),
+        )
+        times = [t for t in (entry.updated, association.updated) if t is not None]
+        found[tariff].extend(times)
+    for use in (TariffUse.AD_HOC, TariffUse.UNSTATED, TariffUse.REGULAR, TariffUse.OTHER):
+        times = [t for tariff, stamp_list in found.items() if tariff.use is use for t in stamp_list]
+        if times:
+            return tuple(found), max(times)
+    return tuple(found), None
+
+
+def _later(first: datetime | None, second: datetime | None) -> datetime | None:
+    if first is None:
+        return second
+    return first if second is None else max(first, second)
+
+
+def _earlier(first: datetime | None, second: datetime | None) -> datetime | None:
+    if first is None:
+        return second
+    return first if second is None else min(first, second)
+
+
+def _associations(
+    entries: Iterable[Any], enabled: set[str], problems: Counter[str]
+) -> dict[_Key, list[_Association]]:
+    result: dict[_Key, list[_Association]] = defaultdict(list)
+    for raw in entries:
+        if not isinstance(raw, dict):
+            problems["tariff association: unreadable"] += 1
+            continue
+        source = _text(raw.get("source"))
+        if source is None or source not in enabled:
+            continue
+        tariff_id = _text(str(raw["tariff_id"])) if raw.get("tariff_id") is not None else None
+        if tariff_id is None:
+            problems["tariff association: no tariff ID"] += 1
+            continue
+        try:
+            association = _Association(
+                tariff_id=tariff_id,
+                use=ocpi.tariff_use(_text(raw.get("audience"))),
+                valid_from=_limit(raw.get("start_date_time")),
+                valid_until=_limit(raw.get("end_date_time")),
+                updated=_moment(raw.get("last_updated")),
+            )
+        except ValueError:
+            problems["tariff association: unreadable"] += 1
+            continue
+        for evse in raw.get("evses") or []:
+            if not isinstance(evse, dict) or raw.get("evses") is None:
+                continue
+            uid = _text(str(evse["evse_uid"])) if evse.get("evse_uid") is not None else None
+            if uid is not None:
+                result[(source, uid)].append(association)
+    return result
+
+
+def _tariffs(entries: Iterable[Any], enabled: set[str], problems: Counter[str]) -> dict[_Key, _Tariff]:
+    result: dict[_Key, _Tariff] = {}
+    for raw in entries:
+        if not isinstance(raw, dict):
+            problems["tariff: unreadable"] += 1
+            continue
+        source = _text(raw.get("source"))
+        if source is None or source not in enabled:
+            continue
+        tariff_id = _text(str(raw["id"])) if raw.get("id") is not None else None
+        if tariff_id is None:
+            problems["tariff: no ID"] += 1
+            continue
+        key = (source, tariff_id)
+        try:
+            result[key] = _tariff(raw)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            problems["tariff: unreadable"] += 1
+            result[key] = _Tariff(_UNKNOWN_TARIFF, None)
+    return result
+
+
+def _tariff(raw: Mapping[str, Any]) -> _Tariff:
+    elements = [e for e in raw["elements"] if not ocpi.is_reservation(ocpi.restrictions_of(e))]
+    components: list[PriceComponent] = []
+    unsupported: set[str] = set()
+    for element in elements:
+        conditions = ocpi.conditions(ocpi.restrictions_of(element))
+        for price in element["price_components"]:
+            if not isinstance(price, dict):
+                raise TypeError("price component is not an object")
+            tax, vat_percent, tax_issue = _tax_and_vat(raw, price)
+            if tax_issue is not None:
+                unsupported.add(tax_issue)
+            kind_issue = _kind_issue(price)
+            if kind_issue is not None:
+                unsupported.add(kind_issue)
+                continue
+            kind = ocpi.KINDS[price["type"]]
+            component = ocpi.component(kind, price, conditions, read_step=ocpi.step_if_readable, tax=tax)
+            components.append(replace(component, vat_percent=vat_percent))
+    minimum = raw.get("min_price")
+    if minimum is not None:
+        amounts = {
+            "excl_vat": minimum.get("before_taxes", minimum.get("excl_vat")),
+            "incl_vat": minimum.get("after_taxes", minimum.get("incl_vat")),
+        }
+        components.append(ocpi.minimum_price(amounts, gross_must_exceed_net=False))
+    tariff = RawTariff(
+        currency=str(raw.get("currency") or ""),
+        components=tuple(components),
+        use=ocpi.tariff_use(raw.get("type")),
+        valid_from=_limit(raw.get("start_date_time")),
+        valid_until=_limit(raw.get("end_date_time")),
+        unsupported=frozenset(unsupported),
+    )
+    return _Tariff(tariff, _moment(raw.get("last_updated")))
+
+
+def _tax_and_vat(tariff: Mapping[str, Any], price: Mapping[str, Any]) -> tuple[Tax, Decimal | None, str | None]:
+    """Reads OCPI 3.0 component-level `tax_included` and `taxes`, falling back to tariff-level `tax_included`."""
+    vat_rates: set[Decimal] = set()
+    for tax_entry in price.get("taxes") or []:
+        if not isinstance(tax_entry, dict):
+            return Tax.UNSTATED, None, "unreadable tax entry"
+        if str(tax_entry.get("name") or "").upper() == "VAT":
+            rate = ocpi.number(tax_entry.get("percentage"))
+            if rate is None:
+                return Tax.UNSTATED, None, "unreadable VAT rate"
+            vat_rates.add(rate)
+    if len(vat_rates) > 1:
+        return Tax.UNSTATED, None, "multiple VAT rates"
+    vat_percent = vat_rates.pop() if vat_rates else None
+
+    comp_included = price.get("tax_included")
+    if isinstance(comp_included, bool):
+        return (Tax.GROSS if comp_included else Tax.NET), vat_percent, None
+    tariff_included = tariff.get("tax_included")
+    if tariff_included == "YES":
+        return Tax.GROSS, vat_percent, None
+    if tariff_included == "NO":
+        return Tax.NET, vat_percent, None
+    if tariff_included == "N/A" and not vat_percent:
+        return Tax.GROSS, vat_percent, None
+    return Tax.UNSTATED, vat_percent, None
+
+
+def _kind_issue(price: Mapping[str, Any]) -> str | None:
+    if "type" not in price or price.get("type") is None:
+        return "missing component type"
+    if price["type"] not in ocpi.KINDS:
+        return str(price["type"])
+    if price["type"] == "ENERGY" and ocpi.is_large_energy_step(ocpi.number(price.get("step_size"))):
+        return "step_size of ENERGY"
+    return None
+
+
+def _limit(text: Any) -> datetime | None:
+    moment = _moment(text)
+    if text and moment is None:
+        raise ValueError(f"Unreadable validity: {text}")
+    return moment
+
+
+def _moment(text: Any) -> datetime | None:
+    return ocpi.moment(text, naive_is_utc=True)
