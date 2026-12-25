@@ -54,10 +54,13 @@ UNLABELLED_PRICES: dict[SourceOrOperator, Reading] = {
     ),
     ("charging_export", "ecomovement"): Reading(
         Tax.GROSS,
-        "No tax label is stated in the NDJSON export. Amounts match published Belgian gross ad-hoc prices"
-        " (Fastned 0.77, Allego DC 0.7502 with 15 EUR/h after 45 min, ENGIE Vianeo AC 0.4235 = 0.35 * 1.21,"
-        " checked 2026-12-25). Monta stays unstated because Colruyt Group (0.33 * 1.21 = 0.40) matches the"
-        " DATS 24 card price rather than the 0.53 bank-card price.",
+        "No tax label is stated in the NDJSON export. The exporter (github.com/jeroentrappers/charging) documents"
+        " that every price of this feed is net with a tax rate and that it adds the tax (docs/sources.md, grossPrice"
+        " in internal/datex/afir_json.go). The data agrees: most operators' prices are a round net amount * 1.21,"
+        " and Fastned 0.77, Electra 0.79 and Shell 0.56/0.79 are round gross prices (checked 2026-12-25). A price"
+        " that the feed did not label would be passed on unchanged. Monta stays unstated because the exporter does"
+        " not mark which of its prices include VAT, and Colruyt Group (0.33 * 1.21 = 0.40) matches the DATS 24"
+        " card price rather than the 0.53 bank-card price.",
     ),
 }
 """How to read prices without a label, by source and sub-source, and optionally operator.

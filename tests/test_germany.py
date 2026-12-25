@@ -353,6 +353,143 @@ class GermanyTest(unittest.TestCase):
         # Conflicting unrestricted tariff pair stays unknown instead of guessing AC/DC order.
         self.assertIsNone(self.price(deduped[4]))
 
+    def test_e_clearing_net_hides_surcharged_unchecked_and_unidentified_points(self) -> None:
+        evse_ids = [
+            "DE*VIA*E1",
+            "DE*QPA*E1",
+            "DE*MBY*E1",
+            "DE MBL E1",
+            "de.gfx.e1",
+            "",
+            None,
+            "*-*",
+            "DE*WSW*E1",
+        ]
+        uids = [str(2000 + i) for i in range(len(evse_ids))]
+        points = self.read(
+            tariffs=[tariff("1", "datex2_e_clearing_net", component(0.52, tax_included=False))],
+            associations=[association("1", "datex2_e_clearing_net", *uids)],
+            locations={
+                "datex2_e_clearing_net": [
+                    location(f"L{uid}", "datex2_e_clearing_net", uid, evse_id)  # type: ignore[arg-type]
+                    for uid, evse_id in zip(uids, evse_ids)
+                ]
+            },
+        )
+        self.assertEqual([p.point_id for p in points], uids)
+        self.assertEqual([p.point_id for p in points if self.price(p) is not None], [uids[-1]])
+        self.assertEqual(self.problems["point: e-clearing.net surcharged prefix"], 3)
+        self.assertEqual(self.problems["point: e-clearing.net unchecked prefix"], 2)
+        self.assertEqual(self.problems["point: e-clearing.net without EVSE ID"], 3)
+
+    def test_prefix_rules_apply_to_e_clearing_net_only(self) -> None:
+        [point] = self.read(
+            tariffs=[
+                tariff("1", "datex2_enbw", component(0.5, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}]))
+            ],
+            associations=[association("1", "datex2_enbw", "1001")],
+            locations={"datex2_enbw": [location("L1", "datex2_enbw", "1001", "DE*QPA*E1")]},
+        )
+        self.assertIsNotNone(self.price(point))
+
+    def test_doubted_prices_are_unknown_and_stay_so_in_other_sub_sources(self) -> None:
+        listed = {
+            "1": ("DE*BPE*E1", "Some name"),
+            "2": ("DE*XXX*E2", "Aral pulse"),
+            "3": ("DE*TMO*E3", "Stadtwerke Example"),
+            "4": ("DE*XXX*E4", "TEAG Mobil"),
+            "5": ("NLLMSE1000011943*1", "ENTEGA"),
+            "6": ("de-jeg-e6", "Some name"),
+            "7": ("DE*XXX*E7", "JOLT Energy"),
+            "8": ("DE*ELI*E8", "Some name"),
+            "9": ("NLLMSE1000000009*1", "Ecotap"),
+        }
+        sources = ("datex2_ecomovement", "datex2_e_clearing_net")
+        points = self.read(
+            tariffs=[
+                tariff("1", source, component(0.5, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}]))
+                for source in sources
+            ],
+            associations=[association("1", source, *listed) for source in sources],
+            locations={
+                source: [
+                    location(f"L{uid}", source, uid, evse_id, operator_name=name)
+                    for uid, (evse_id, name) in listed.items()
+                ]
+                for source in sources
+            },
+        )
+        deduped = list(without_duplicates(points, self.problems))
+        self.assertEqual([p.point_id for p in deduped], list(listed))
+        self.assertEqual({p.source_key for p in deduped}, {"ocpdb/datex2_ecomovement"})
+        self.assertEqual([p.point_id for p in deduped if self.price(p) is not None], ["9"])
+        self.assertEqual([p.point_id for p in points if self.price(p) is not None], ["9", "9"])
+        for operator, count in {"Aral pulse": 4, "TEAG": 4, "ENTEGA": 2, "JOLT": 4, "Eliso": 2}.items():
+            self.assertEqual(self.problems[f"point: price of {operator} doubted"], count, operator)
+
+    def kept(self, positions: dict[str, tuple[float, float]]) -> list[str]:
+        """The names of the positions whose points are read."""
+        points = self.read(
+            tariffs=[],
+            associations=[],
+            locations={
+                "datex2_enbw": [
+                    location(name, "datex2_enbw", name, f"DE*{n}", coordinates={"latitude": lat, "longitude": lon})
+                    for n, (name, (lat, lon)) in enumerate(positions.items())
+                ]
+            },
+        )
+        return [p.point_id for p in points if p.point_id is not None]
+
+    def test_keeps_points_at_the_border_and_on_islands(self) -> None:
+        positions = {
+            "List on Sylt": (55.017, 8.437),
+            "Heligoland": (54.182, 7.886),
+            "Borkum": (53.588, 6.662),
+            "Putgarten on Ruegen": (54.670, 13.412),
+            "Flensburg harbour": (54.806, 9.433),
+            "Selfkant": (51.020, 5.920),
+            "Aachen Koepfchen": (50.720, 6.115),
+            "Perl": (49.473, 6.378),
+            "Kehl": (48.574, 7.803),
+            "Weil am Rhein": (47.589, 7.611),
+            "Buesingen": (47.697, 8.690),
+            "Konstanz": (47.660, 9.175),
+            "Oberstdorf": (47.409, 10.279),
+            "Berchtesgaden": (47.630, 13.001),
+            "Passau": (48.574, 13.465),
+            "Goerlitz": (51.153, 14.989),
+        }
+        self.assertEqual(self.kept(positions), list(positions))
+
+    def test_skips_positions_outside_germany_whatever_the_country_says(self) -> None:
+        positions = {
+            "Portugal": (38.59, -7.91),
+            "Romania": (46.7, 27.2),
+            "latitude and longitude swapped": (11.0, 49.0),
+            "Amsterdam": (52.373, 4.893),
+            "Prague": (50.087, 14.421),
+            "Vienna": (48.208, 16.373),
+            "Zurich": (47.377, 8.540),
+            "Strasbourg centre": (48.583, 7.710),
+            "Copenhagen": (55.676, 12.568),
+            "Poznan": (52.406, 16.925),
+        }
+        self.assertEqual(self.kept(positions), [])
+        self.assertEqual(self.problems["point: position not in Germany"], len(positions))
+
+    def test_malformed_records_affect_only_themselves(self) -> None:
+        bad_status = location("L1", "datex2_enbw", "1", "DE*1", status=["x"])  # type: ignore[arg-type]
+        bad_connectors = location("L2", "datex2_enbw", "2", "DE*2")
+        bad_connectors["charging_pool"][0]["evses"][0]["connectors"] = 5
+        points = self.read(
+            tariffs=[],
+            associations=[],
+            locations={"datex2_enbw": [bad_status, bad_connectors, location("L3", "datex2_enbw", "3", "DE*3")]},
+        )
+        self.assertEqual([p.point_id for p in points], ["3"])
+        self.assertEqual(self.problems["point: unreadable"], 2)
+
     def test_enabled_sub_sources_order_and_exclusions(self) -> None:
         self.assertLess(
             ENABLED_SUB_SOURCES.index("datex2_ecomovement"),

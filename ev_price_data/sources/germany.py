@@ -16,7 +16,7 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -31,7 +31,10 @@ from ..model import (
     RawTariff,
     TariffUse,
     Tax,
+    normalise_evse_id,
 )
+from ..outline import is_inside_or_near
+from .germany_outline import OUTLINE
 
 SOURCE = "ocpdb"
 BASE_URL = "https://api.mobidata-bw.de/ocpdb/api/ocpi/3.0"
@@ -55,7 +58,7 @@ ENABLED_SUB_SOURCES: tuple[str, ...] = (
     "datex2_inergia",
     "datex2_taubert",
     "datex2_wirelane",
-    # Single-tariff points outside DEGFX/DEMBL/DEMBT are used (net, 19% VAT); conflicting unrestricted pairs
+    # Single-tariff points are used (net, 19% VAT), except those of the prefixes below; conflicting unrestricted pairs
     # stay unknown in prices.py because DELETE000101-114 contradicts AC < DC.
     "datex2_e_clearing_net",
 )
@@ -70,11 +73,49 @@ _MAX_PAGES = 200
 _PLAUSIBLE_KW = (1, 2000)
 _NOT_IN_USE = {"REMOVED", "PLANNED"}
 _GERMANY = {"DEU", "DE"}
+_BORDER_MARGIN_KM = 5
+"""How far outside the outline a position may be. More than the simplification of the outline, so that no
+point in Germany is lost; points just across the border can pass."""
 _CHUNK = 1 << 20
 _UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
 """Makes the price of a point unknown, whatever other tariffs it has."""
-_SURCHARGED_E_CLEARING_PREFIXES = ("DEGFX", "DEMBL", "DEMBT")
-"""EVSE ID prefixes where datex2_e_clearing_net is +0.02 EUR/kWh net above datex2_ecomovement (337/337 shared)."""
+_SURCHARGED_E_CLEARING_PREFIXES = ("DEGFX", "DEMBL", "DEMBT", "DEVIA")
+"""EVSE ID prefixes where datex2_e_clearing_net is 0.02 EUR/kWh net above datex2_ecomovement.
+
+On every EVSE that both list, of these operators the price differs by that amount. None of them belongs to
+Ladenetz, so the surcharge is not limited to it. The export of the same platform (mob-echs) carries the
+surcharged value too, so agreement with it says nothing.
+"""
+_UNCHECKED_E_CLEARING_PREFIXES = ("DEQPA", "DEMBY")
+"""Q-Park and MBLTY: only datex2_e_clearing_net lists them, so their prices cannot be compared and may carry
+the surcharge. Unknown until checked against a price that the operator publishes."""
+
+
+class _Doubted(NamedTuple):
+    operator: str
+    prefixes: tuple[str, ...]
+    """Starts of normalised EVSE IDs."""
+    names: tuple[str, ...]
+    """Starts of the operator name, in lower case."""
+
+
+# Operators whose prices contradict what they publish themselves, for reasons not yet known. All their
+# prices are unknown, in every sub-source, so that no other listing of the same charger brings them back.
+# The amounts are in EUR/kWh, as read on 2026-12-25 from datex2_ecomovement and from the operator. Remove
+# a row once the difference is explained.
+_DOUBTED_PRICES = (
+    # 0.958 against 0.79.
+    _Doubted("Aral pulse", ("DEBPE",), ("aral pulse",)),
+    # 0.785 and 0.610 against 0.49. A few other operators use the TEAG prefix and are included.
+    _Doubted("TEAG", ("DETMO",), ("teag",)),
+    # 0.547, 0.607 and 0.666 against 0.49, 0.52 and 0.55. By name only: the EVSE IDs are those of a
+    # platform that other operators use too.
+    _Doubted("ENTEGA", (), ("entega",)),
+    # 0.833 against 0.79.
+    _Doubted("JOLT", ("DEJEG",), ("jolt",)),
+    # 0.5296 against 0.59 and 0.64 in Eliso's own feed.
+    _Doubted("Eliso", ("DEELI",), ("eliso",)),
+)
 
 
 class _Skip(Exception):
@@ -267,6 +308,9 @@ def _read_sub_source(
                 except _Skip as reason:
                     problems[str(reason)] += 1
                     continue
+                except (AttributeError, TypeError, ValueError):
+                    problems["point: unreadable"] += 1
+                    continue
                 if point.matching_id is not None:
                     changed = _moment(evse.get("last_updated")) or datetime.min.replace(tzinfo=UTC)
                     previous = newest.get(point.matching_id)
@@ -324,15 +368,21 @@ def _point(
     if country is not None and country.upper() not in _GERMANY:
         raise _Skip("point: position not in Germany")
     latitude, longitude = _position(location.get("coordinates"))
+    if not is_inside_or_near(OUTLINE, latitude, longitude, _BORDER_MARGIN_KM):
+        raise _Skip("point: position not in Germany")
     connectors = [c for c in evse.get("connectors") or [] if isinstance(c, dict)]
     power, current = _power_and_current(connectors)
     uid = _text(evse.get("uid"))
     evse_id = _text(evse.get("evse_id"))
     used, updated = _tariffs_of(sub_source, uid, by_tariff, by_evse, problems)
-    if sub_source == "datex2_e_clearing_net" and _has_surcharged_prefix(evse_id):
-        problems["point: e-clearing.net surcharged prefix"] += 1
+    if sub_source == "datex2_e_clearing_net" and (issue := _e_clearing_issue(evse_id)) is not None:
+        problems[f"point: e-clearing.net {issue}"] += 1
         used = (_UNKNOWN_TARIFF,)
     operator = location.get("operator") if isinstance(location.get("operator"), dict) else {}
+    operator_name = _text(operator.get("name"))
+    if (doubted := _doubted_operator(evse_id, operator_name)) is not None:
+        problems[f"point: price of {doubted} doubted"] += 1
+        used = (_UNKNOWN_TARIFF,)
     return ChargingPoint(
         source=SOURCE,
         sub_source=sub_source,
@@ -342,7 +392,7 @@ def _point(
         longitude=longitude,
         point_id=uid,
         evse_id=evse_id,
-        operator=_text(operator.get("name")),
+        operator=operator_name,
         party=_party(operator.get("emobility_uid")),
         site_name=_text(location.get("name")),
         power_kw=power,
@@ -352,11 +402,25 @@ def _point(
     )
 
 
-def _has_surcharged_prefix(evse_id: str | None) -> bool:
-    if evse_id is None:
-        return False
-    normalized = evse_id.replace("*", "").replace("-", "").upper()
-    return normalized.startswith(_SURCHARGED_E_CLEARING_PREFIXES)
+def _e_clearing_issue(evse_id: str | None) -> str | None:
+    """Why the price of a datex2_e_clearing_net point cannot be trusted."""
+    normalised = None if evse_id is None else normalise_evse_id(evse_id)
+    if normalised is None:
+        return "without EVSE ID"
+    if normalised.startswith(_SURCHARGED_E_CLEARING_PREFIXES):
+        return "surcharged prefix"
+    if normalised.startswith(_UNCHECKED_E_CLEARING_PREFIXES):
+        return "unchecked prefix"
+    return None
+
+
+def _doubted_operator(evse_id: str | None, operator_name: str | None) -> str | None:
+    normalised = (None if evse_id is None else normalise_evse_id(evse_id)) or ""
+    name = (operator_name or "").casefold()
+    for doubted in _DOUBTED_PRICES:
+        if normalised.startswith(doubted.prefixes) or name.startswith(doubted.names):
+            return doubted.operator
+    return None
 
 
 def _text(value: Any) -> str | None:
