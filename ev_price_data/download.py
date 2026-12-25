@@ -10,8 +10,9 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 USER_AGENT = "Python-urllib"
-TIMEOUT_SECONDS = 60
-"""For connecting and for each read, not for the whole download."""
+TIMEOUT_SECONDS = 180
+"""For connecting and for each read, not for the whole download. A query service sends nothing until it has
+run the query, which can take as long as the time limit stated in the query."""
 ATTEMPTS = 4
 LONGEST_PAUSE_SECONDS = 300
 _CHUNK = 1 << 20
@@ -19,6 +20,11 @@ _CHUNK = 1 << 20
 
 class DownloadError(Exception):
     """The file could not be downloaded, even after repeating the request."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+        """The status of the server's last answer, None if there was none."""
 
 
 def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sleep) -> None:
@@ -37,7 +43,7 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
                 error.close()
                 pause = _requested_pause(error.headers.get("Retry-After"))
                 if error.code != 429 and error.code < 500:
-                    raise DownloadError(f"{url}: status {error.code}") from error
+                    raise DownloadError(f"{url}: status {error.code}", error.code) from error
                 problem: Exception = error
             except (OSError, HTTPException) as error:
                 pause, problem = None, error
@@ -47,7 +53,8 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
             if pause is None:
                 pause = 5 * 2 ** (attempt - 1)
             if attempt == ATTEMPTS or pause > LONGEST_PAUSE_SECONDS:
-                raise DownloadError(f"{url}: {problem} (attempt {attempt})") from problem
+                status = problem.code if isinstance(problem, HTTPError) else None
+                raise DownloadError(f"{url}: {problem} (attempt {attempt})", status) from problem
             sleep(pause)
     finally:
         part.unlink(missing_ok=True)

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       accept_drop:
-        description: "Comma-separated source names (or 'all') to accept a >30% drop after rule changes"
+        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, ocpdb, charging_export, osm, sfoe"
         required: false
         default: ""
         type: string
@@ -23,6 +23,8 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
+    # A complete run takes 90 to 120 minutes. The download for Germany alone gives up after 4 hours.
+    timeout-minutes: 330
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -58,15 +60,19 @@ jobs:
         id: deployment
         uses: actions/deploy-pages@v4
 
-      # GitHub disables scheduled workflows in public repos after 60 days without activity.
+      # GitHub disables scheduled workflows in public repos after 60 days without activity. The commit
+      # is made even if the build has failed, and its own failure does not fail the run.
       - name: Monthly status commit
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        id: status
+        if: ${{ !cancelled() }}
+        continue-on-error: true
         run: |
-          today="$(date -u +%Y-%m-%d)"
-          day="$(date -u +%d)"
-          if [ "$day" != "01" ] && [ -f status/last-run.txt ]; then
+          last="$(cat status/last-run.txt 2>/dev/null || true)"
+          now="$(date -u +%s)"
+          if [ -n "$last" ] && then_="$(date -u -d "$last" +%s 2>/dev/null)" && [ $((now - then_)) -lt $((25 * 86400)) ]; then
             exit 0
           fi
+          today="$(date -u +%Y-%m-%d)"
           mkdir -p status
           printf '%s\n' "$today" > status/last-run.txt
           git config user.name "github-actions[bot]"
@@ -76,4 +82,18 @@ jobs:
             exit 0
           fi
           git commit -m "Update monthly status ($today)"
-          git push
+          branch="$(git rev-parse --abbrev-ref HEAD)"
+          # Someone may have pushed during the build.
+          for attempt in 1 2 3; do
+            if git pull --rebase origin "$branch" && git push origin "HEAD:$branch"; then
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Explain a failed status commit
+        if: ${{ !cancelled() && steps.status.outcome == 'failure' }}
+        run: |
+          echo "::warning::The monthly status commit failed. This does not affect the publication; the next run tries again."

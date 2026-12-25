@@ -51,6 +51,7 @@ def check_dataset(
     *,
     accepted_loss: int = 0,
     other_files: Collection[str] = (),
+    require_price: bool = True,
 ) -> Report:
     """All problems of the dataset in the directory.
 
@@ -58,6 +59,8 @@ def check_dataset(
     `accepted_loss` is the number of sites by which sources are lower because a lower result of
     theirs has just been accepted; they do not count as a loss of the dataset. `other_files` are
     the paths, with `/`, of files that are published although `index.json` does not list them.
+    Without `require_price` a dataset in which no site has a price is accepted, as it is when the
+    prices of its sources have expired.
     """
     check = _Check(limits)
     index = check.index(directory)
@@ -74,7 +77,7 @@ def check_dataset(
         if not file.is_dir() and path not in expected:
             check.error(path, "not listed in index.json")
 
-    check.totals(index, previous_index, accepted_loss)
+    check.totals(index, previous_index, accepted_loss, require_price)
     return check.report
 
 
@@ -349,7 +352,13 @@ class _Check:
         if layer == "all" and is_priced_fast:
             self.priced_fast[identity] += 1
 
-    def totals(self, index: Mapping[str, Any], previous: Mapping[str, Any] | None, accepted_loss: int) -> None:
+    def totals(
+        self,
+        index: Mapping[str, Any],
+        previous: Mapping[str, Any] | None,
+        accepted_loss: int,
+        require_price: bool,
+    ) -> None:
         total = self.sites["all"].total()
         if total == 0:
             self.error("dataset", "contains no site")
@@ -373,7 +382,7 @@ class _Check:
             for name, counted in (("points", self.points[key]), ("pricedPoints", self.priced[key])):
                 if name in source and source[name] != counted:
                     self.error("index.json", f"source {key} states {source[name]} {name}, the tiles contain {counted}")
-        if not self.priced.total():
+        if require_price and not self.priced.total():
             self.error("dataset", "contains no site with a price")
 
         if previous is None:

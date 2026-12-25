@@ -1,17 +1,23 @@
 import gzip
 import json
+import io
 import tempfile
 import unittest
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
-from ev_price_data import history
+from ev_price_data import history, run
+from ev_price_data.checks import Report
 from ev_price_data.dataset import Licence
 from ev_price_data.model import ChargingPoint
+from ev_price_data.download import DownloadError
 from ev_price_data.run import (
+    RATES_FILE,
     SFOE_LICENCE,
     SOURCE_DESCRIPTIONS,
+    PreviousStateError,
     SourceAdapter,
     SourceDescription,
     run_pipeline,
@@ -20,6 +26,8 @@ from ev_price_data.run import (
 from .examples import NOW, UNITS_PER_EURO, point, tariff
 
 DAY = timedelta(days=1)
+URL = "https://pages.invalid/data"
+ECB_XML = b"<Envelope><Cube><Cube time='%s'><Cube currency='CHF' rate='0.93'/></Cube></Cube></Envelope>"
 
 
 def _adapter(name: str, points: list[ChargingPoint], *, data_time: datetime = NOW, is_register: bool = False):
@@ -34,6 +42,37 @@ def _failing_adapter(name: str):
         raise RuntimeError("boom")
 
     return SourceAdapter(name, fetch)
+
+
+def _points(source: str, count: int = 1) -> list[ChargingPoint]:
+    return [
+        point(tariff("0.49"), source=source, operator=f"Op {i}", latitude=48.1 + i * 0.001) for i in range(count)
+    ]
+
+
+def _swiss(price: str = "0.55") -> ChargingPoint:
+    return point(
+        tariff(price, currency="CHF"),
+        source="sfoe",
+        country="CH",
+        time_zone="Europe/Zurich",
+        latitude=47.37,
+        longitude=8.54,
+        operator="CH Op",
+    )
+
+
+def _server(published: Path, broken: dict[str, int] | None = None):
+    """Stands in for `download`: serves the files of `published`, or answers with the status in `broken`."""
+
+    def download(url: str, target: Path, **_) -> None:
+        rel = url.removeprefix(URL + "/")
+        status = (broken or {}).get(rel, 200 if (published / rel).is_file() else 404)
+        if status != 200:
+            raise DownloadError(f"{url}: status {status}", status)
+        target.write_bytes((published / rel).read_bytes())
+
+    return patch.object(run, "download", download)
 
 
 class RunPipelineTest(unittest.TestCase):
@@ -213,6 +252,228 @@ class RunPipelineTest(unittest.TestCase):
         self.assertEqual([], empty_summary.report.errors)
         self.assertEqual("new result is empty", empty_summary.source_reasons["direct"])
         self.assertEqual(1, json.loads((empty_out / "index.json").read_bytes())["sites"])
+
+    def publish(self, name: str = "published", *, age: timedelta = DAY, direct: int = 1, export: int = 1) -> Path:
+        output, _, _ = self.run_once(
+            name,
+            now=NOW - age,
+            main_adapters=(_adapter("direct", _points("direct", direct)), _adapter("export", _points("export", export))),
+            sfoe_adapter=_adapter("sfoe", [_swiss()]),
+        )
+        return output
+
+    def next_run(self, name: str, published: Path | None, *, broken=None, direct=None, export=None, sfoe=None, **kwargs):
+        with _server(published or self.root / "nothing", broken):
+            return self.run_once(
+                name,
+                now=NOW,
+                main_adapters=(
+                    direct or _adapter("direct", _points("direct")),
+                    export or _adapter("export", _points("export")),
+                ),
+                sfoe_adapter=sfoe or _adapter("sfoe", [_swiss()]),
+                previous_url=URL,
+                **kwargs,
+            )
+
+    def test_failing_swiss_source_without_history_leaves_only_switzerland_out(self):
+        output, summary, _ = self.next_run("first", None, sfoe=_failing_adapter("sfoe"))
+        self.assertEqual([], summary.report.errors)
+        self.assertTrue((output / "index.json").exists())
+        self.assertFalse((output / "sfoe").exists())
+        self.assertIn("sfoe/: left out of this publication", summary.source_warnings)
+
+    def test_expired_swiss_data_stays_without_prices(self):
+        published = self.publish(age=15 * DAY)
+        output, summary, _ = self.next_run("expired", published, sfoe=_failing_adapter("sfoe"))
+        self.assertEqual([], summary.report.errors)
+        assert summary.sfoe_report is not None
+        self.assertEqual([], summary.sfoe_report.errors)
+        index = json.loads((output / "sfoe" / "index.json").read_bytes())
+        self.assertEqual(0, index["sources"]["sfoe"]["pricedPoints"])
+        self.assertTrue((output / "sfoe" / "history" / "sfoe.json.gz").exists())
+
+    def test_invalid_swiss_dataset_keeps_its_history_and_does_not_block(self):
+        published = self.publish()
+        check = run.check_dataset
+
+        def fail_swiss(directory: Path, *args, **kwargs) -> Report:
+            report = check(directory, *args, **kwargs)
+            if directory.name == "sfoe":
+                report.errors.append("dataset: broken")
+            return report
+
+        with patch.object(run, "check_dataset", fail_swiss):
+            output, summary, _ = self.next_run("bad-sfoe", published, sfoe=_adapter("sfoe", [_swiss("0.66")]))
+        self.assertEqual([], summary.report.errors)
+        assert summary.sfoe_report is not None
+        self.assertTrue(summary.sfoe_report.errors)
+        self.assertEqual(["history/sfoe.json.gz"], run._files_below(output / "sfoe"))
+        self.assertEqual(
+            (published / "sfoe" / "history" / "sfoe.json.gz").read_bytes(),
+            (output / "sfoe" / "history" / "sfoe.json.gz").read_bytes(),
+        )
+
+    def test_exception_in_swiss_dataset_does_not_block(self):
+        del self.descriptions["sfoe"]
+        output, summary, _ = self.next_run("crash-sfoe", None)
+        self.assertEqual([], summary.report.errors)
+        self.assertFalse((output / "sfoe").exists())
+
+    def test_missing_published_files_are_a_first_publication(self):
+        _, summary, _ = self.next_run("first", None)
+        self.assertEqual("first result", summary.source_reasons["direct"])
+        self.assertEqual([], summary.source_warnings)
+
+    def test_previous_state_that_cannot_be_downloaded_ends_the_run(self):
+        published = self.publish()
+        for rel in ("index.json", "history/export.json.gz"):
+            for export in (_failing_adapter("export"), None):
+                with self.subTest(rel=rel, fails=export is not None), self.assertRaises(PreviousStateError):
+                    self.next_run(f"503-{rel[0]}-{export is None}", published, broken={rel: 503}, export=export)
+
+    def test_accepting_every_drop_overrides_a_damaged_index_but_no_failed_download(self):
+        published = self.publish()
+        with self.assertRaises(PreviousStateError):
+            self.next_run("503", published, broken={"index.json": 503}, accept_drop=("all",))
+        (published / "index.json").write_bytes(b"broken")
+        with self.assertRaises(PreviousStateError):
+            self.next_run("damaged", published)
+        _, summary, _ = self.next_run("overridden", published, accept_drop=("all",))
+        self.assertEqual([], summary.report.errors)
+
+    def test_swiss_state_error_matters_only_without_new_swiss_result(self):
+        published = self.publish()
+        broken = {"sfoe/history/sfoe.json.gz": 503}
+        output, summary, _ = self.next_run("fresh", published, broken=broken)
+        self.assertTrue((output / "sfoe" / "index.json").exists())
+        self.assertTrue(any("without comparison" in w for w in summary.source_warnings))
+        with self.assertRaises(PreviousStateError):
+            self.next_run("failed", published, broken=broken, sfoe=_failing_adapter("sfoe"))
+
+    def test_published_source_without_history(self):
+        published = self.publish(export=10)
+        broken = {"history/export.json.gz": 404}
+        for name, export in (("failed", _failing_adapter("export")), ("lower", _adapter("export", _points("export", 2)))):
+            with self.subTest(name), self.assertRaises(PreviousStateError):
+                self.next_run(name, published, broken=broken, export=export)
+
+        output, summary, _ = self.next_run(
+            "complete", published, broken=broken, export=_adapter("export", _points("export", 10))
+        )
+        self.assertEqual([], summary.report.errors)
+        self.assertIn("export is published, but its history is missing", summary.source_warnings)
+
+        output, summary, _ = self.next_run(
+            "overridden",
+            published,
+            broken=broken,
+            export=_failing_adapter("export"),
+            accept_drop=("export",),
+            direct=_adapter("direct", _points("direct", 10)),
+        )
+        self.assertNotIn("export", json.loads((output / "index.json").read_bytes())["sources"])
+
+    def test_published_source_with_damaged_history(self):
+        published = self.publish()
+        (published / "history" / "export.json.gz").write_bytes(gzip.compress(b"broken"))
+        with self.assertRaises(PreviousStateError):
+            self.next_run("damaged", published, export=_failing_adapter("export"))
+
+    def test_history_of_a_disabled_part_is_not_published_again(self):
+        old = [
+            point(tariff("0.49"), source="direct", sub_source=part, operator=part, latitude=48.1 + i * 0.01)
+            for i, part in enumerate(("on", "off"))
+        ]
+        previous = self.root / "parts"
+        history.save(
+            previous / "history" / "direct.json.gz",
+            history.History(history.Result(tuple(old), NOW - DAY, NOW - DAY, history.Counts(2, 2))),
+        )
+        self.descriptions["direct/on"] = self.descriptions["direct"]
+        adapter = SourceAdapter("direct", _failing_adapter("direct").fetch, sub_sources=frozenset({"on"}))
+        output, summary, _ = self.run_once(
+            "disabled", now=NOW, main_adapters=(adapter,), sfoe_adapter=None, previous_dir=previous
+        )
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual(["direct/on"], list(json.loads((output / "index.json").read_bytes())["sources"]))
+        saved = history.load(output / "history" / "direct.json.gz")
+        self.assertEqual(["on"], [p.sub_source for p in saved.good.points])
+
+    def test_warnings_name_reused_expired_and_missing_sources(self):
+        published = self.publish(age=15 * DAY)
+        _, summary, _ = self.next_run("reused", published, export=_failing_adapter("export"))
+        [warning] = summary.source_warnings
+        for part in ("export: source failed (RuntimeError: boom)", "using the result of 2026-", "expired"):
+            self.assertIn(part, warning)
+        _, summary, _ = self.next_run("missing", None, export=_failing_adapter("export"))
+        self.assertEqual(
+            ["export: not in the dataset, source failed (RuntimeError: boom)"], summary.source_warnings
+        )
+
+    def run_with_rates(self, name: str, published: Path | None, today: bytes | None):
+        def download_rates(directory: Path) -> Path:
+            if today is None:
+                raise DownloadError("ECB: status 503", 503)
+            (directory / "rates.xml").write_bytes(today)
+            return directory / "rates.xml"
+
+        with patch.object(run, "download_rates", download_rates):
+            output = self.root / name
+            summary = run_pipeline(
+                output,
+                self.root / f"{name}-work",
+                now=NOW,
+                descriptions=self.descriptions,
+                main_adapters=(_adapter("direct", _points("direct")),),
+                sfoe_adapter=None,
+                previous_dir=published,
+                log=lambda _: None,
+            )
+        return output, summary
+
+    def test_published_exchange_rates_are_used_if_todays_cannot_be_loaded(self):
+        published, summary = self.run_with_rates("rates", None, ECB_XML % b"2026-06-25")
+        self.assertEqual([], summary.report.errors)
+        output, summary = self.run_with_rates("fallback", published, None)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual((published / RATES_FILE).read_bytes(), (output / RATES_FILE).read_bytes())
+        self.assertIn("exchange rates of 2026-06-25", summary.source_warnings[0])
+
+        old, _ = self.run_with_rates("old", None, ECB_XML % b"2026-05-01")
+        for previous in (old, None):
+            with self.subTest(previous=previous), self.assertRaises(DownloadError):
+                self.run_with_rates(f"no-rates-{previous is None}", previous, None)
+
+
+class MainTest(unittest.TestCase):
+    def main(self, *arguments: str, **pipeline) -> tuple[int, str]:
+        with (
+            patch.object(run, "run_pipeline", **pipeline),
+            patch("sys.stdout", new_callable=io.StringIO) as out,
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            return run.main(["--output", "unused", *arguments]), out.getvalue()
+
+    def test_unknown_source_names_are_rejected_before_the_run(self):
+        for option in ("--accept-drop", "--sources"):
+            with self.subTest(option), self.assertRaises(SystemExit):
+                self.main(option, "germany", side_effect=AssertionError("must not run"))
+
+    def test_only_the_main_dataset_decides_the_exit_code(self):
+        summary = run.RunSummary(Report(), Report(errors=["broken\nfile"]), 0, 0, {}, ["ocpdb: source failed"])
+        code, out = self.main(return_value=summary)
+        self.assertEqual(0, code)
+        self.assertEqual("::warning::ocpdb: source failed\n::warning::sfoe: broken file\n", out)
+        code, out = self.main(return_value=run.RunSummary(Report(errors=["bad"]), None, 0, 0, {}, []))
+        self.assertEqual((1, "::error::main: bad\n"), (code, out))
+
+    def test_unreadable_previous_state_is_an_error(self):
+        code, out = self.main(side_effect=PreviousStateError("no index"))
+        self.assertEqual((1, "::error::Nothing published: no index\n"), (code, out))
+
+    def test_swiss_changes_note_does_not_claim_a_combination(self):
+        self.assertNotIn("combined", SOURCE_DESCRIPTIONS["sfoe"].changes)
 
 
 if __name__ == "__main__":

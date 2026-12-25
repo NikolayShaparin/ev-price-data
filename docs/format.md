@@ -7,6 +7,11 @@ The dataset is a set of static JSON files (UTF-8, no byte order mark) below one 
 | `index.json` | Existing tiles with their hashes, sources with credits |
 | `all/10/<x>/<y>.json` | Every site in this map tile, with and without price |
 | `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
+| `sfoe/index.json`, `sfoe/all/…`, `sfoe/fast/…` | Switzerland and Liechtenstein, as a separate dataset of the same format |
+
+The dataset is under ODbL 1.0, but records of sources listed as CC BY 4.0 stay under that licence. The dataset below `sfoe/` is **not** under ODbL: its `index.json` states the terms of the Swiss Federal Office of Energy, which require the source to be given and permission for commercial use. It can be missing, for example while its source fails; clients then show the rest.
+
+The `history/` folders and their contents are for the next run of the pipeline, not for clients.
 
 All prices are ad-hoc prices, i.e. for paying without a contract, and include VAT. Prices that are known only for another way of paying are marked as [approximate](#approximate-prices).
 

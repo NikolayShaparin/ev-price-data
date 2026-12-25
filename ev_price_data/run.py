@@ -4,16 +4,22 @@ Follows the 11 steps documented in README.md: each source is read, filtered, cou
 against its history independently; then all chosen points are filtered for Tesla again, deduplicated
 in source preference order, built into sites, cleaned of covered register entries, written and
 validated before publication.
+
+The published state of the previous run is what keeps a failing source in the dataset. If it cannot
+be read for another reason than that it does not exist, the run fails and the published version stays.
+The Swiss dataset is separate: if it cannot be built or does not pass its checks, only it is left out.
 """
 
 import argparse
 import json
+import shutil
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -23,8 +29,8 @@ from .checks import PriceLimits, Report, check_dataset
 from .dataset import CHANGES, ODBL, Licence, SourceInfo, write_dataset
 from .download import DownloadError, download
 from .duplicates import without_covered_register_entries, without_duplicates
-from .exchange_rates import download_rates, read_rates
-from .history import Counts, History, HistoryError, Result
+from .exchange_rates import download_rates, read_date, read_rates
+from .history import Counts, History, HistoryError, Reason, Result
 from .model import ChargingPoint
 from .prices import MAX_EUR_PER_FEE, MAX_EUR_PER_KWH, MIN_EUR_PER_KWH, price_of
 from .sites import build_sites
@@ -38,6 +44,17 @@ SFOE_LICENCE = Licence(
     "Open use (source required; commercial use requires permission)",
     "https://opendata.swiss/de/dataset/ladestationen-fuer-elektroautos",
 )
+
+
+RATES_FILE = "history/eurofxref-daily.xml"
+"""The exchange rates of a run, published for the next one."""
+MAX_RATES_AGE = timedelta(days=30)
+# In percent.
+_MAX_DROP = 30
+
+
+class PreviousStateError(Exception):
+    """The published state cannot be read, and going on could lose a part of it."""
 
 
 @dataclass(frozen=True)
@@ -156,6 +173,10 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         name="SFOE ich tanke strom (Switzerland, Liechtenstein)",
         credit="Swiss Federal Office of Energy (SFOE), ich tanke strom",
         licence=SFOE_LICENCE,
+        changes=(
+            "Converted to another format. Prices were converted to include VAT;"
+            " unclear prices, duplicates and Tesla sites were left out."
+        ),
     ),
 }
 """Every source key that may be published, with its required credit and licence."""
@@ -169,6 +190,8 @@ class SourceAdapter:
     fetch: Callable[[Path, Counter[str], datetime], tuple[list[ChargingPoint], datetime]]
     is_register: bool = False
     """Entries without a price from register sources are dropped within 100 m of a priced charger of the same speed."""
+    sub_sources: frozenset[str] | None = None
+    """Those that may be published, None if the source has no parts."""
 
 
 def _fetch_france(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -205,8 +228,8 @@ def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -
 MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     SourceAdapter("qualicharge", _fetch_france),
     SourceAdapter("ndw", _fetch_netherlands),
-    SourceAdapter("ocpdb", _fetch_germany),
-    SourceAdapter("charging_export", _fetch_belgium),
+    SourceAdapter("ocpdb", _fetch_germany, sub_sources=frozenset(germany.ENABLED_SUB_SOURCES)),
+    SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
     SourceAdapter("osm", _fetch_italy, is_register=True),
 )
 SFOE_ADAPTER = SourceAdapter("sfoe", _fetch_switzerland)
@@ -219,6 +242,18 @@ class RunSummary:
     accepted_loss: int
     sfoe_accepted_loss: int
     source_reasons: dict[str, str]
+    source_warnings: list[str]
+    """About sources that are missing, reused or expired, and about old exchange rates."""
+
+
+@dataclass(frozen=True)
+class _Built:
+    """What `_build_dataset` wrote, as far as the checks need it."""
+
+    previous_index: Mapping[str, Any] | None
+    accepted_loss: int
+    expired: bool
+    """A source was too old, so its prices were left out."""
 
 
 def run_pipeline(
@@ -239,10 +274,10 @@ def run_pipeline(
     run_time = now or datetime.now(UTC)
     if run_time.tzinfo is None:
         raise ValueError(f"Time without time zone: {run_time}")
+    warnings: list[str] = []
+    rates_file: Path | None = None
     if units_per_euro is None:
-        rates_dir = work_dir / "rates"
-        rates_dir.mkdir(parents=True, exist_ok=True)
-        units_per_euro = read_rates(download_rates(rates_dir))
+        units_per_euro, rates_file = _exchange_rates(work_dir, previous_dir, previous_url, run_time, warnings)
     limits = PriceLimits(MIN_EUR_PER_KWH, MAX_EUR_PER_KWH, MAX_EUR_PER_FEE, units_per_euro)
 
     output.mkdir(parents=True, exist_ok=True)
@@ -250,7 +285,7 @@ def run_pipeline(
         raise FileExistsError(f"Not empty: {output}")
 
     source_reasons: dict[str, str] = {}
-    main_report, main_loss = _build_dataset(
+    main = _build_dataset(
         output=output,
         work_dir=work_dir,
         adapters=main_adapters,
@@ -260,62 +295,112 @@ def run_pipeline(
         now=run_time,
         previous_dir=previous_dir,
         previous_url=previous_url,
-        history_prefix="history",
-        index_rel="index.json",
+        cache_dir=work_dir / "previous",
+        previous_histories={},
+        optional=False,
         accept_drop=accept_drop,
         source_reasons=source_reasons,
+        warnings=warnings,
         log=log,
     )
+    if rates_file is not None:
+        (output / RATES_FILE).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(rates_file, output / RATES_FILE)
 
     sfoe_report: Report | None = None
     sfoe_loss = 0
     sfoe_other_files: list[str] = []
     if sfoe_adapter is not None:
         sfoe_output = output / "sfoe"
-        sfoe_report, sfoe_loss = _build_dataset(
-            output=sfoe_output,
-            work_dir=work_dir,
-            adapters=(sfoe_adapter,),
-            descriptions=descriptions,
-            limits=limits,
-            licence=SFOE_LICENCE,
-            now=run_time,
-            previous_dir=previous_dir / "sfoe" if previous_dir is not None else None,
-            previous_url=f"{previous_url.rstrip('/')}/sfoe" if previous_url else None,
-            history_prefix="history",
-            index_rel="index.json",
-            accept_drop=accept_drop,
-            source_reasons=source_reasons,
-            log=log,
-        )
-        sfoe_other_files = sorted(
-            file.relative_to(output).as_posix() for file in sfoe_output.rglob("*") if file.is_file()
-        )
+        previous_histories: dict[str, History] = {}
+        try:
+            sfoe = _build_dataset(
+                output=sfoe_output,
+                work_dir=work_dir,
+                adapters=(sfoe_adapter,),
+                descriptions=descriptions,
+                limits=limits,
+                licence=SFOE_LICENCE,
+                now=run_time,
+                previous_dir=previous_dir / "sfoe" if previous_dir is not None else None,
+                previous_url=f"{previous_url.rstrip('/')}/sfoe" if previous_url else None,
+                cache_dir=work_dir / "previous" / "sfoe",
+                previous_histories=previous_histories,
+                optional=True,
+                accept_drop=accept_drop,
+                source_reasons=source_reasons,
+                warnings=warnings,
+                log=log,
+            )
+            sfoe_loss = sfoe.accepted_loss
+            sfoe_report = check_dataset(
+                sfoe_output,
+                limits,
+                sfoe.previous_index,
+                accepted_loss=sfoe_loss,
+                other_files=_files_below(sfoe_output, "history"),
+                require_price=not sfoe.expired,
+            )
+        except PreviousStateError:
+            raise
+        except Exception as error:  # The separate dataset must never block the main one.
+            sfoe_report = Report(errors=[f"{type(error).__name__}: {error}"])
+        if sfoe_report.errors:
+            warnings.append("sfoe/: left out of this publication")
+            shutil.rmtree(sfoe_output, ignore_errors=True)
+            # The next run still needs the last good result.
+            for name, saved_history in previous_histories.items():
+                history.save(sfoe_output / "history" / f"{name}.json.gz", saved_history)
+        sfoe_other_files = [f"sfoe/{path}" for path in _files_below(sfoe_output)]
 
-    main_history_files = sorted(
-        file.relative_to(output).as_posix()
-        for file in (output / "history").rglob("*")
-        if file.is_file()
-    ) if (output / "history").exists() else []
-    previous_main_index = _load_previous_index(previous_dir, previous_url, "index.json")
     checked_main = check_dataset(
         output,
         limits,
-        previous_main_index,
-        accepted_loss=main_loss,
-        other_files=[*main_history_files, *sfoe_other_files],
+        main.previous_index,
+        accepted_loss=main.accepted_loss,
+        other_files=[*_files_below(output, "history"), *sfoe_other_files],
     )
-    # Merge any write-time errors captured before final check (currently none unless empty).
-    checked_main.errors = [*main_report.errors, *checked_main.errors]
-    checked_main.warnings = [*main_report.warnings, *checked_main.warnings]
 
     return RunSummary(
         report=checked_main,
         sfoe_report=sfoe_report,
-        accepted_loss=main_loss,
+        accepted_loss=main.accepted_loss,
         sfoe_accepted_loss=sfoe_loss,
         source_reasons=source_reasons,
+        source_warnings=warnings,
     )
+
+
+def _files_below(directory: Path, part: str = "") -> list[str]:
+    """The paths of all files in a part of the directory, relative to the directory."""
+    return sorted(f.relative_to(directory).as_posix() for f in (directory / part).rglob("*") if f.is_file())
+
+
+def _exchange_rates(
+    work_dir: Path,
+    previous_dir: Path | None,
+    previous_url: str | None,
+    now: datetime,
+    warnings: list[str],
+) -> tuple[Mapping[str, Decimal], Path]:
+    """Today's rates, or else those published by an earlier run, if they are not too old.
+
+    Rates only decide whether a price is plausible, so slightly old ones cannot make a price wrong.
+    """
+    directory = work_dir / "rates"
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        path = download_rates(directory)
+        return read_rates(path), path
+    except (DownloadError, OSError, ValueError, ET.ParseError) as error:
+        previous = _previous_file(previous_dir, previous_url, RATES_FILE, work_dir / "previous")
+        if previous is None:
+            raise
+        day = read_date(previous)
+        if now.date() - day > MAX_RATES_AGE:
+            raise
+        warnings.append(f"exchange rates of {day} used, today's cannot be loaded: {error}")
+        return read_rates(previous), previous
 
 
 def _build_dataset(
@@ -329,51 +414,130 @@ def _build_dataset(
     now: datetime,
     previous_dir: Path | None,
     previous_url: str | None,
-    history_prefix: str,
-    index_rel: str,
+    cache_dir: Path,
+    previous_histories: dict[str, History],
+    optional: bool,
     accept_drop: Collection[str],
     source_reasons: dict[str, str],
+    warnings: list[str],
     log: Callable[[str], None],
-) -> tuple[Report, int]:
+) -> _Built:
+    """Writes one dataset with its histories. `previous_histories` receives those of the previous run.
+
+    With `optional`, published state that cannot be downloaded does not end the run if every source
+    gives a new result, since nothing is lost then.
+    """
     all_points: list[ChargingPoint] = []
     source_times: dict[str, datetime] = {}
     register_sources: set[str] = set()
     histories_to_save: list[tuple[str, History]] = []
     accepted_loss = 0
+    expired = False
+
+    previous_index: Mapping[str, Any] | None = None
+    index_error: PreviousStateError | None = None
+    try:
+        previous_index = _load_previous_index(previous_dir, previous_url, cache_dir)
+    except PreviousStateError as error:
+        # An override helps against a damaged file only. A failed download is worth another run.
+        if "all" in accept_drop and not isinstance(error.__cause__, DownloadError):
+            warnings.append(f"previous index.json ignored: {error}")
+        elif optional:
+            index_error = error
+        else:
+            raise
 
     for adapter in adapters:
         source_dir = work_dir / adapter.name
         source_dir.mkdir(parents=True, exist_ok=True)
         problems: Counter[str] = Counter()
-        previous_history = _load_previous_history(
-            adapter.name,
-            previous_dir,
-            previous_url,
-            history_prefix,
-            work_dir / "previous-history",
-            log,
-        )
+        previous_history: History | None = None
+        unreadable = "missing"
+        state_error = index_error
+        rel = f"history/{adapter.name}.json.gz"
+        try:
+            path = _previous_file(previous_dir, previous_url, rel, cache_dir)
+            if path is not None:
+                previous_history = history.load(path)
+        except PreviousStateError as error:
+            if not optional:
+                raise
+            state_error = error
+        except HistoryError as error:
+            unreadable = f"unusable ({error})"
+            log(f"[{adapter.name}] previous history ignored: {error}")
+
+        def publishable(source: str, sub_source: str, adapter: SourceAdapter = adapter) -> bool:
+            key = f"{source}/{sub_source}" if sub_source else source
+            return key in descriptions and (adapter.sub_sources is None or sub_source in adapter.sub_sources)
+
+        if previous_history is not None:
+            good = previous_history.good
+            kept = tuple(p for p in good.points if publishable(p.source, p.sub_source or ""))
+            if len(kept) != len(good.points):
+                log(f"[{adapter.name}] {len(good.points) - len(kept)} points of the history are no longer published")
+                counts = _count_source(kept, good.run_time, limits.units_per_euro)
+                previous_history = (
+                    replace(previous_history, good=replace(good, points=kept, counts=counts)) if kept else None
+                )
+        if previous_history is not None:
+            previous_histories[adapter.name] = previous_history
+
         new_result: Result | None = None
+        failure = ""
         try:
             raw_points, data_time = adapter.fetch(source_dir, problems, now)
             filtered = list(without_tesla(raw_points, problems))
             counts = _count_source(filtered, now, limits.units_per_euro)
             new_result = Result(tuple(filtered), data_time, now, counts)
         except Exception as error:  # One source failing must never affect another source.
-            log(f"[{adapter.name}] failed: {type(error).__name__}: {error}")
+            failure = f"{type(error).__name__}: {error}"
+            log(f"[{adapter.name}] failed: {failure}")
+        if problems:
+            log(f"[{adapter.name}] problems: {dict(problems)}")
 
         drop_ok = "all" in accept_drop or adapter.name in accept_drop
+        usable = new_result is not None and bool(new_result.points) and bool(new_result.counts.sites)
+        if state_error is not None:
+            if not usable:
+                raise state_error
+            warnings.append(f"{adapter.name}: new result published without comparison, {state_error}")
+        if previous_history is None:
+            listed = _listed_counts(previous_index, adapter.name, publishable)
+            if listed is not None:
+                lower = not usable or any(
+                    value * 100 < before * (100 - _MAX_DROP)
+                    for value, before in zip((len(new_result.points), new_result.counts.priced_points), listed)
+                )
+                problem = f"{adapter.name} is published, but its history is {unreadable}"
+                if lower and not drop_ok:
+                    raise PreviousStateError(
+                        f"{problem} and there is no new result that could replace it."
+                        f" To publish anyway, accept a drop of {adapter.name}."
+                    )
+                warnings.append(problem)
+
         choice = history.choose(new_result, previous_history, now, accept_drop=drop_ok)
         source_reasons[adapter.name] = str(choice.reason)
         log(
             f"[{adapter.name}] {choice.reason}"
             f" (points={len(choice.points)}, expired={choice.expired}, sites_lost={choice.sites_lost})"
         )
+        detail = f"{choice.reason} ({failure})" if failure else str(choice.reason)
+        if not choice.points:
+            warnings.append(f"{adapter.name}: not in the dataset, {detail}")
+        elif choice.reason not in (Reason.NEW, Reason.FIRST):
+            if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED):
+                detail += f", using the result of {choice.data_time:%Y-%m-%d}"
+            if choice.expired:
+                detail += ", which has expired and is published without prices"
+            warnings.append(f"{adapter.name}: {detail}")
         if choice.history is not None:
             histories_to_save.append((adapter.name, choice.history))
         if choice.data_time is not None:
             source_times[adapter.name] = choice.data_time
         accepted_loss += choice.sites_lost
+        expired = expired or choice.expired
         all_points.extend(choice.points)
         if adapter.is_register:
             register_sources.add(adapter.name)
@@ -394,19 +558,28 @@ def _build_dataset(
     # Step 10: write dataset files into the empty directory (index.json last), then histories beside them.
     write_dataset(output, sites, source_infos, created=now, licence=licence)
     for name, saved_history in histories_to_save:
-        history.save(output / history_prefix / f"{name}.json.gz", saved_history)
+        history.save(output / "history" / f"{name}.json.gz", saved_history)
+    return _Built(previous_index, accepted_loss, expired)
 
-    if licence is ODBL:
-        # Checked in caller after separate datasets are added to `other_files`.
-        return Report(), accepted_loss
 
-    history_files = (
-        sorted(f.relative_to(output).as_posix() for f in (output / history_prefix).rglob("*") if f.is_file())
-        if (output / history_prefix).exists()
-        else []
+def _listed_counts(
+    index: Mapping[str, Any] | None, source_name: str, publishable: Callable[[str, str], bool]
+) -> tuple[int, int] | None:
+    """Points and priced points that the published index states for a source, None if it is not in it."""
+    sources = index.get("sources") if index is not None else None
+    if not isinstance(sources, dict):
+        return None
+    records = []
+    for key, record in sources.items():
+        source, _, part = key.partition("/")
+        if source == source_name and publishable(source, part) and isinstance(record, dict):
+            records.append(record)
+    if not records:
+        return None
+    points, priced = (
+        sum(r[name] for r in records if type(r.get(name)) is int) for name in ("points", "pricedPoints")
     )
-    previous_index = _load_previous_index(previous_dir, previous_url, index_rel)
-    return check_dataset(output, limits, previous_index, accepted_loss=accepted_loss, other_files=history_files), accepted_loss
+    return points, priced
 
 
 def _count_source(
@@ -455,59 +628,46 @@ def _source_infos(
     return infos
 
 
-def _load_previous_history(
-    source_name: str,
-    previous_dir: Path | None,
-    previous_url: str | None,
-    history_prefix: str,
-    cache_dir: Path,
-    log: Callable[[str], None],
-) -> History | None:
-    rel = f"{history_prefix}/{source_name}.json.gz"
-    target: Path | None = None
+def _previous_file(previous_dir: Path | None, previous_url: str | None, rel: str, cache_dir: Path) -> Path | None:
+    """A file of the published dataset, None if there is none."""
     if previous_dir is not None:
         candidate = previous_dir / rel
-        if candidate.exists():
-            target = candidate
-    elif previous_url:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        candidate = cache_dir / f"{source_name}.json.gz"
-        try:
-            download(f"{previous_url.rstrip('/')}/{rel}", candidate)
-            target = candidate
-        except DownloadError as error:
-            log(f"[{source_name}] no previous history downloaded: {error}")
-            return None
-    if target is None:
+        return candidate if candidate.exists() else None
+    if not previous_url:
         return None
+    target = cache_dir / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        return history.load(target)
-    except HistoryError as error:
-        log(f"[{source_name}] previous history ignored: {error}")
-        return None
+        download(f"{previous_url.rstrip('/')}/{rel}", target)
+    except DownloadError as error:
+        if error.status == 404:
+            return None
+        raise PreviousStateError(f"the published {rel} cannot be downloaded: {error}") from error
+    return target
 
 
 def _load_previous_index(
-    previous_dir: Path | None,
-    previous_url: str | None,
-    index_rel: str,
+    previous_dir: Path | None, previous_url: str | None, cache_dir: Path
 ) -> Mapping[str, Any] | None:
-    try:
-        if previous_dir is not None:
-            path = previous_dir / index_rel
-            return json.loads(path.read_bytes()) if path.exists() else None
-        if previous_url:
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "index.json"
-                download(f"{previous_url.rstrip('/')}/{index_rel}", path)
-                return json.loads(path.read_bytes())
-    except (OSError, ValueError, DownloadError):
+    path = _previous_file(previous_dir, previous_url, "index.json", cache_dir)
+    if path is None:
         return None
-    return None
+    try:
+        index = json.loads(path.read_bytes())
+    except (OSError, ValueError) as error:
+        raise PreviousStateError(f"the published index.json cannot be read: {error}") from error
+    if not isinstance(index, dict):
+        raise PreviousStateError("the published index.json is not an object")
+    return index
 
 
 def _parse_accept_drop(raw: str) -> set[str]:
     return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def _annotation(level: str, message: str) -> str:
+    """A line that GitHub Actions shows with the run. It must not contain line breaks."""
+    return f"::{level}::{' '.join(message.split()).replace('%', '%25')}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -528,6 +688,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    names = [a.name for a in (*MAIN_ADAPTERS, SFOE_ADAPTER)]
+    for option, value, allowed in (
+        ("--sources", args.sources, names),
+        ("--accept-drop", args.accept_drop, ["all", *names]),
+    ):
+        if unknown := _parse_accept_drop(value) - set(allowed):
+            parser.error(f"{option}: unknown {', '.join(sorted(unknown))}; valid are {', '.join(allowed)}")
+
     selected = _parse_accept_drop(args.sources)
     main_adapters = tuple(a for a in MAIN_ADAPTERS if not selected or a.name in selected)
     sfoe_adapter = SFOE_ADAPTER if not selected or SFOE_ADAPTER.name in selected else None
@@ -544,24 +712,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             accept_drop=accept_drop,
         )
 
-    if args.work_dir is not None:
-        summary = execute(args.work_dir)
-    else:
-        with tempfile.TemporaryDirectory() as tmp:
-            summary = execute(Path(tmp))
+    try:
+        if args.work_dir is not None:
+            summary = execute(args.work_dir)
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = execute(Path(tmp))
+    except PreviousStateError as error:
+        print(_annotation("error", f"Nothing published: {error}"))
+        return 1
 
+    for warning in summary.source_warnings:
+        print(_annotation("warning", warning))
     for warning in summary.report.warnings:
-        print(f"WARNING (main): {warning}")
+        print(_annotation("warning", f"main: {warning}"))
     for error in summary.report.errors:
-        print(f"ERROR (main): {error}", file=sys.stderr)
+        print(_annotation("error", f"main: {error}"))
     if summary.sfoe_report is not None:
-        for warning in summary.sfoe_report.warnings:
-            print(f"WARNING (sfoe): {warning}")
-        for error in summary.sfoe_report.errors:
-            print(f"ERROR (sfoe): {error}", file=sys.stderr)
+        for problem in (*summary.sfoe_report.warnings, *summary.sfoe_report.errors):
+            print(_annotation("warning", f"sfoe: {problem}"))
 
-    failed = bool(summary.report.errors) or bool(summary.sfoe_report and summary.sfoe_report.errors)
-    return 1 if failed else 0
+    return 1 if summary.report.errors else 0
 
 
 if __name__ == "__main__":

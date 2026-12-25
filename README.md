@@ -6,7 +6,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A price that is known only for another way of paying is published as approximate, with the reason, for the listed operators only.
 - Tesla sites are not included.
 
-**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany, Belgium, Switzerland (separate dataset outside ODbL) and Italy (locations only via OpenStreetMap), daily runner, and GitHub Pages workflow exist.
+**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany, Belgium, Switzerland (separate dataset outside ODbL) and Italy (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, and the builder and workflow for the live status of France exist.
 
 ## Layout
 
@@ -27,7 +27,9 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/exchange_rates.py` | Loads ECB daily exchange rates |
 | `ev_price_data/run.py` | Runs the complete daily pipeline for the ODbL and SFOE datasets |
 | `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `germany`, `belgium`, `switzerland`, `italy`) |
+| `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
+| `.github/workflows/status-fr.yml` | Publishes the live status of France |
 | `docs/format.md` | The published files, for authors of clients |
 | `tests/` | Unit tests with hand-written data |
 
@@ -38,7 +40,7 @@ For each source, on its own, so that the failure of one does not affect another:
 1. Read its points.
 2. `without_tesla`: decides by operator name, party, EVSE ID and source, never by the name of the site.
 3. Count its sites and its points with a price.
-4. `history.load`, then `history.choose` with the new result, or without one if reading failed. It returns the points to use, the time of their data, the reason for the log, and the history to save. A history that cannot be loaded counts as none.
+4. `history.load`, then `history.choose` with the new result, or without one if reading failed. It returns the points to use, the time of their data, the reason for the log, and the history to save. Points of a part that is no longer enabled are removed from a history first.
 5. `history.save`.
 
 Then with the points of all sources, the preferred source first:
@@ -51,6 +53,17 @@ Then with the points of all sources, the preferred source first:
 11. `check_dataset`: if it reports an error, nothing is published.
 
 The history files are published with the dataset, and `check_dataset` is told their paths. A source without a usable new result keeps its last good one with its data time. After 14 days its chargers stay, without prices. The rules, also for a source that has become smaller for good, are described in `history.py`.
+
+## The published state
+
+Each run reads `index.json` and the histories of the run before from the published files:
+
+- A file that does not exist (status 404) means that there is none. Any other failure to download it ends the run, and the published version stays.
+- If the index lists a source whose history is missing or unusable, the run goes on only with a new result of that source that is at most 30% below what the index states. To publish anyway, accept a drop of the source (`accept_drop` of the workflow, `--accept-drop` of the runner).
+- The Swiss dataset in `sfoe/` never ends the run for the other one. If it cannot be built or fails its checks, it is left out and its history kept. Only if its published state cannot be downloaded and there is also no new Swiss result does the run end, as going on would lose that state.
+- If today's exchange rates cannot be loaded, those published by an earlier run are used, if they are at most 30 days old. They only decide whether a price is plausible.
+
+Every source that is missing, reused or expired is shown as a warning of the workflow run. The download for Germany gives up after 4 hours, or if the server asks for a pause of more than an hour, and its history is then used.
 
 ## Price rules
 
@@ -88,4 +101,4 @@ python -m unittest
 
 ## Licences
 
-Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources.
+Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources. The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).

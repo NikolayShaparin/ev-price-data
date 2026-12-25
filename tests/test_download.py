@@ -1,3 +1,4 @@
+import re
 import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
@@ -6,7 +7,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
 
-from ev_price_data.download import ATTEMPTS, LONGEST_PAUSE_SECONDS, USER_AGENT, DownloadError, download
+from ev_price_data.download import (
+    ATTEMPTS,
+    LONGEST_PAUSE_SECONDS,
+    TIMEOUT_SECONDS,
+    USER_AGENT,
+    DownloadError,
+    download,
+)
+from ev_price_data.sources import italy
 
 type Answer = tuple[int, dict[str, str], bytes]
 COMPLETE: Answer = (200, {}, b"content")
@@ -77,9 +86,19 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual([], self.pauses)
 
     def test_other_errors_are_not_repeated(self):
-        with self.assertRaises(DownloadError):
+        with self.assertRaises(DownloadError) as raised:
             self.download((404, {}, b""), COMPLETE)
+        self.assertEqual(404, raised.exception.status)
         self.assertEqual(1, len(self.answers))
+
+    def test_status_of_the_last_attempt_is_reported(self):
+        with self.assertRaises(DownloadError) as raised:
+            self.download(*[(503, {}, b"")] * ATTEMPTS)
+        self.assertEqual(503, raised.exception.status)
+
+    def test_timeout_outlasts_the_time_limit_of_the_overpass_query(self):
+        [limit] = re.findall(r"\[timeout:(\d+)\]", italy.QUERY)
+        self.assertGreater(TIMEOUT_SECONDS, int(limit))
 
     def test_incomplete_file_is_loaded_again(self):
         self.download((200, {"Content-Length": "100"}, b"part"), COMPLETE)

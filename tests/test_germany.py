@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from ev_price_data.download import DownloadError
 from ev_price_data.duplicates import without_duplicates
 from ev_price_data.model import ChargingPoint, ComponentKind, Current, Tariff, TariffUse, Tax
 from ev_price_data.prices import price_of
@@ -437,6 +438,33 @@ class GermanyTest(unittest.TestCase):
         self.assertEqual(sleeps[0], 600.0)
         self.assertEqual(sleeps[1:], [60, 60, 60, 60])
         self.assertIn("source_uid=datex2_enbw", calls[-1])
+
+    def rate_limited(self, retry_after: str | None, clock: Any) -> tuple[list[str], list[float]]:
+        """The requests and pauses until a download that only gets 429 gives up."""
+        calls: list[str] = []
+        sleeps: list[float] = []
+
+        def fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:
+            calls.append(request.full_url)
+            headers = {} if retry_after is None else {"Retry-After": retry_after}
+            raise HTTPError(request.full_url, 429, "Too Many Requests", headers, None)  # type: ignore[arg-type]
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(germany, "urlopen", side_effect=fake_urlopen),
+            self.assertRaises(DownloadError),
+        ):
+            download_files(Path(directory), sleep=sleeps.append, clock=lambda: clock(sleeps))
+        return calls, sleeps
+
+    def test_download_does_not_wait_longer_than_an_hour(self) -> None:
+        calls, sleeps = self.rate_limited("86400", lambda _: 0.0)
+        self.assertEqual((1, []), (len(calls), sleeps))
+
+    def test_download_gives_up_at_its_deadline(self) -> None:
+        # Each request takes so long that only one pause still fits before the end.
+        calls, sleeps = self.rate_limited(None, lambda sleeps: len(sleeps) * (germany.MAX_DOWNLOAD_SECONDS - 599.0))
+        self.assertEqual((2, [600.0]), (len(calls), sleeps))
 
 
 if __name__ == "__main__":

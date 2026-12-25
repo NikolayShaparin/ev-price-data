@@ -1,6 +1,7 @@
 """Reference exchange rates (units per euro) from the European Central Bank."""
 
 import xml.etree.ElementTree as ET
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -34,3 +35,11 @@ def read_rates(path: Path) -> dict[str, Decimal]:
     if "CHF" not in rates:
         raise ValueError(f"ECB rate file {path.name} does not contain CHF")
     return rates
+
+
+def read_date(path: Path) -> date:
+    """The day for which the ECB published the rates of the file."""
+    for element in ET.parse(path).iter():
+        if (day := element.attrib.get("time")) is not None:
+            return date.fromisoformat(day)
+    raise ValueError(f"ECB rate file {path.name} states no date")

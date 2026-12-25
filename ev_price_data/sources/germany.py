@@ -40,6 +40,10 @@ PAGE_PAUSE_SECONDS = 60
 RATE_LIMIT_PAUSE_SECONDS = 600
 """Minimum wait after HTTP 429, matching the server's bulk-request limit."""
 MAX_ATTEMPTS = 4
+LONGEST_RETRY_AFTER_SECONDS = 3600
+"""If the server asks for a longer pause, it is not asked again."""
+MAX_DOWNLOAD_SECONDS = 4 * 3600
+"""For all pages with their pauses. A complete run takes about half of it."""
 
 ENABLED_SUB_SOURCES: tuple[str, ...] = (
     # Preferred over datex2_e_clearing_net, which is +0.02 EUR/kWh net higher on shared EVSEs.
@@ -102,14 +106,23 @@ def download_files(
     sub_sources: Sequence[str] = ENABLED_SUB_SOURCES,
     pause_seconds: float = PAGE_PAUSE_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> tuple[list[Path], list[Path], dict[str, list[Path]]]:
     """Downloads tariffs, tariff associations and each sub-source's locations strictly sequentially.
 
     Returns `(tariff_pages, association_pages, location_pages_by_sub_source)`.
+    Gives up if a pause would end more than `MAX_DOWNLOAD_SECONDS` after the start.
     """
-    tariffs = _download_pages("tariffs", "tariffs", "", directory, pause_seconds=pause_seconds, sleep=sleep)
+    end = clock() + MAX_DOWNLOAD_SECONDS
+
+    def wait(seconds: float) -> None:
+        if clock() + seconds > end:
+            raise DownloadError(f"{BASE_URL}: not finished within {MAX_DOWNLOAD_SECONDS} s")
+        sleep(seconds)
+
+    tariffs = _download_pages("tariffs", "tariffs", "", directory, pause_seconds=pause_seconds, sleep=wait)
     associations = _download_pages(
-        "tariff-associations", "tariff-associations", "", directory, pause_seconds=pause_seconds, sleep=sleep
+        "tariff-associations", "tariff-associations", "", directory, pause_seconds=pause_seconds, sleep=wait
     )
     locations = {
         sub_source: _download_pages(
@@ -118,7 +131,7 @@ def download_files(
             f"&source_uid={sub_source}",
             directory,
             pause_seconds=pause_seconds,
-            sleep=sleep,
+            sleep=wait,
         )
         for sub_source in sub_sources
     }
@@ -176,7 +189,7 @@ def _download_page(url: str, target: Path, *, sleep: Callable[[float], None]) ->
                 return
             if pause is None:
                 pause = 5 * 2 ** (attempt - 1)
-            if attempt == MAX_ATTEMPTS:
+            if attempt == MAX_ATTEMPTS or pause > LONGEST_RETRY_AFTER_SECONDS:
                 raise DownloadError(f"{url}: {problem} (attempt {attempt})") from problem
             sleep(pause)
     finally:
