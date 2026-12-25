@@ -3,6 +3,7 @@
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from email.message import Message
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
@@ -27,8 +28,10 @@ class DownloadError(Exception):
         """The status of the server's last answer, None if there was none."""
 
 
-def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sleep) -> None:
+def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sleep) -> Message:
     """Writes the content of `url` to `target`, which is replaced only by a complete file.
+
+    Returns the headers of the response.
 
     The request is repeated after 429, server errors and broken connections. If the server asks for
     a pause longer than `LONGEST_PAUSE_SECONDS`, it is not asked again.
@@ -37,7 +40,7 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
     try:
         for attempt in range(1, ATTEMPTS + 1):
             try:
-                _fetch(url, part)
+                headers = _fetch(url, part)
             # An HTTPError is an OSError as well, so it has to come first.
             except HTTPError as error:
                 error.close()
@@ -49,7 +52,7 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
                 pause, problem = None, error
             else:
                 part.replace(target)
-                return
+                return headers
             if pause is None:
                 pause = 5 * 2 ** (attempt - 1)
             if attempt == ATTEMPTS or pause > LONGEST_PAUSE_SECONDS:
@@ -60,7 +63,7 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
         part.unlink(missing_ok=True)
 
 
-def _fetch(url: str, target: Path) -> None:
+def _fetch(url: str, target: Path) -> Message:
     request = Request(url, headers={"User-Agent": USER_AGENT})
     with urlopen(request, timeout=TIMEOUT_SECONDS) as response, target.open("wb") as file:
         size = 0
@@ -71,6 +74,7 @@ def _fetch(url: str, target: Path) -> None:
         expected = response.headers.get("Content-Length")
         if expected is not None and size != int(expected):
             raise ConnectionError(f"{size} of {expected} bytes received")
+        return response.headers
 
 
 def _requested_pause(retry_after: str | None) -> float | None:
