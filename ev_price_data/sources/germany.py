@@ -51,7 +51,8 @@ ENABLED_SUB_SOURCES: tuple[str, ...] = (
     "datex2_inergia",
     "datex2_taubert",
     "datex2_wirelane",
-    # Kept in vat.EXCLUDED_SUB_SOURCES until DEGFX/DEMBL/DEMBT and AC/DC pairs are decided.
+    # Single-tariff points outside DEGFX/DEMBL/DEMBT are used (net, 19% VAT); conflicting unrestricted pairs
+    # stay unknown in prices.py because DELETE000101-114 contradicts AC < DC.
     "datex2_e_clearing_net",
 )
 """Enabled sub-sources in deduplication preference order (first wins).
@@ -68,6 +69,8 @@ _GERMANY = {"DEU", "DE"}
 _CHUNK = 1 << 20
 _UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
 """Makes the price of a point unknown, whatever other tariffs it has."""
+_SURCHARGED_E_CLEARING_PREFIXES = ("DEGFX", "DEMBL", "DEMBT")
+"""EVSE ID prefixes where datex2_e_clearing_net is +0.02 EUR/kWh net above datex2_ecomovement (337/337 shared)."""
 
 
 class _Skip(Exception):
@@ -311,7 +314,11 @@ def _point(
     connectors = [c for c in evse.get("connectors") or [] if isinstance(c, dict)]
     power, current = _power_and_current(connectors)
     uid = _text(evse.get("uid"))
+    evse_id = _text(evse.get("evse_id"))
     used, updated = _tariffs_of(sub_source, uid, by_tariff, by_evse, problems)
+    if sub_source == "datex2_e_clearing_net" and _has_surcharged_prefix(evse_id):
+        problems["point: e-clearing.net surcharged prefix"] += 1
+        used = (_UNKNOWN_TARIFF,)
     operator = location.get("operator") if isinstance(location.get("operator"), dict) else {}
     return ChargingPoint(
         source=SOURCE,
@@ -321,7 +328,7 @@ def _point(
         latitude=latitude,
         longitude=longitude,
         point_id=uid,
-        evse_id=_text(evse.get("evse_id")),
+        evse_id=evse_id,
         operator=_text(operator.get("name")),
         party=_party(operator.get("emobility_uid")),
         site_name=_text(location.get("name")),
@@ -330,6 +337,13 @@ def _point(
         updated=updated or _moment(evse.get("last_updated")),
         tariffs=used,
     )
+
+
+def _has_surcharged_prefix(evse_id: str | None) -> bool:
+    if evse_id is None:
+        return False
+    normalized = evse_id.replace("*", "").replace("-", "").upper()
+    return normalized.startswith(_SURCHARGED_E_CLEARING_PREFIXES)
 
 
 def _text(value: Any) -> str | None:
@@ -495,6 +509,8 @@ def _tariff(raw: Mapping[str, Any]) -> _Tariff:
             tax, vat_percent, tax_issue = _tax_and_vat(raw, price)
             if tax_issue is not None:
                 unsupported.add(tax_issue)
+            if _is_ignorable_typeless(element, price):
+                continue
             kind_issue = _kind_issue(price)
             if kind_issue is not None:
                 unsupported.add(kind_issue)
@@ -546,6 +562,16 @@ def _tax_and_vat(tariff: Mapping[str, Any], price: Mapping[str, Any]) -> tuple[T
     if tariff_included == "N/A" and not vat_percent:
         return Tax.GROSS, vat_percent, None
     return Tax.UNSTATED, vat_percent, None
+
+
+def _is_ignorable_typeless(element: Mapping[str, Any], price: Mapping[str, Any]) -> bool:
+    """Whether a component without a type is an unrestricted zero placeholder with no step size."""
+    return (
+        price.get("type") is None
+        and not ocpi.restrictions_of(element)
+        and set(price) <= {"type", "price", "tax_included", "taxes"}
+        and ocpi.number(price.get("price")) == 0
+    )
 
 
 def _kind_issue(price: Mapping[str, Any]) -> str | None:

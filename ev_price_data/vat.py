@@ -62,12 +62,7 @@ Without an entry the prices are unknown, as with `UNSTATED`.
 Operators of the Netherlands whose prices stay unknown on purpose are listed with the reason in
 `sources.netherlands.VAT_READINGS`."""
 
-EXCLUDED_SUB_SOURCES: dict[tuple[str, str], str] = {
-    ("ocpdb", "datex2_e_clearing_net"): (
-        "All tariffs are net without a VAT rate (14,613/14,613 match export x1.19), but 14,780/17,108 points carry"
-        " unrestricted AC/DC pairs and DEGFX/DEMBL/DEMBT are +0.02 EUR/kWh net above datex2_ecomovement."
-    ),
-}
+EXCLUDED_SUB_SOURCES: dict[tuple[str, str], str] = {}
 """Sub-sources of which all prices are unknown, whether they have a label or not, with the reason."""
 
 STANDARD_RATES: dict[str, Decimal] = {

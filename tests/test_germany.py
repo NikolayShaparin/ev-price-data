@@ -265,32 +265,92 @@ class GermanyTest(unittest.TestCase):
         self.assertIsNone(self.price(point))
         self.assertEqual(self.problems["tariff: unreadable"], 0)
 
-    def test_e_clearing_net_stays_excluded_and_ecomovement_wins_duplicates(self) -> None:
+    def test_typeless_zero_placeholder_is_ignored_while_nonzero_stays_unsupported(self) -> None:
+        [zero_ok, nonzero_bad] = self.read(
+            tariffs=[
+                tariff(
+                    "1",
+                    "datex2_e_clearing_net",
+                    component(0.454, tax_included=False),
+                    component(0.0, kind=None, tax_included=False),
+                ),
+                tariff(
+                    "2",
+                    "datex2_e_clearing_net",
+                    component(0.5662, tax_included=False),
+                    component(7.2, kind=None, tax_included=False),
+                ),
+            ],
+            associations=[
+                association("1", "datex2_e_clearing_net", "1001"),
+                association("2", "datex2_e_clearing_net", "1002"),
+            ],
+            locations={
+                "datex2_e_clearing_net": [
+                    location("L1", "datex2_e_clearing_net", "1001", "DE*SWK*E1"),
+                    location("L2", "datex2_e_clearing_net", "1002", "DE*SWK*E2"),
+                ]
+            },
+        )
+        self.assertEqual(zero_ok.tariffs[0].unsupported, frozenset())
+        price = self.price(zero_ok)
+        assert price is not None
+        self.assertEqual(price.prices[0].price, Decimal("0.5403"))
+        self.assertIn("missing component type", nonzero_bad.tariffs[0].unsupported)
+        self.assertIsNone(self.price(nonzero_bad))
+        self.assertEqual(self.problems["tariff: unreadable"], 0)
+
+    def test_e_clearing_net_prefixes_pairs_and_ecomovement_preference(self) -> None:
         points = self.read(
             tariffs=[
                 tariff("1", "datex2_ecomovement", component(0.50, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}])),
                 tariff("2", "datex2_e_clearing_net", component(0.52, tax_included=False), tax_included="NO"),
+                tariff("3", "datex2_e_clearing_net", component(0.378, tax_included=False), tax_included="NO"),
+                tariff("4", "datex2_e_clearing_net", component(0.513, tax_included=False), tax_included="NO"),
             ],
             associations=[
                 association("1", "datex2_ecomovement", "1001"),
                 association("2", "datex2_e_clearing_net", "2002"),
                 association("2", "datex2_e_clearing_net", "2003"),
+                association("2", "datex2_e_clearing_net", "2004"),
+                association("2", "datex2_e_clearing_net", "2005"),
+                association("3", "datex2_e_clearing_net", "2006"),
+                association("4", "datex2_e_clearing_net", "2006"),
             ],
             locations={
                 "datex2_ecomovement": [location("L1", "datex2_ecomovement", "1001", "DE*GFX*E1")],
                 "datex2_e_clearing_net": [
                     location("L2", "datex2_e_clearing_net", "2002", "DE*GFX*E1"),
-                    location("L3", "datex2_e_clearing_net", "2003", "DE*WSW*E1"),
+                    location("L3", "datex2_e_clearing_net", "2003", "DE*GFX*E2"),
+                    location("L4", "datex2_e_clearing_net", "2004", "DE*MBL*E1"),
+                    location("L5", "datex2_e_clearing_net", "2005", "DE*WSW*E1"),
+                    location("L6", "datex2_e_clearing_net", "2006", "DE*SLG*E1"),
                 ],
             },
         )
         deduped = list(without_duplicates(points, self.problems))
-        self.assertEqual([p.source_key for p in deduped], ["ocpdb/datex2_ecomovement", "ocpdb/datex2_e_clearing_net"])
+        self.assertEqual(
+            [(p.source_key, p.evse_id) for p in deduped],
+            [
+                ("ocpdb/datex2_ecomovement", "DE*GFX*E1"),
+                ("ocpdb/datex2_e_clearing_net", "DE*GFX*E2"),
+                ("ocpdb/datex2_e_clearing_net", "DE*MBL*E1"),
+                ("ocpdb/datex2_e_clearing_net", "DE*WSW*E1"),
+                ("ocpdb/datex2_e_clearing_net", "DE*SLG*E1"),
+            ],
+        )
         self.assertEqual(self.problems["point: also in a preferred source"], 1)
+        self.assertEqual(self.problems["point: e-clearing.net surcharged prefix"], 3)
         eco_price = self.price(deduped[0])
         assert eco_price is not None
         self.assertEqual(eco_price.prices[0].price, Decimal("0.5950"))
         self.assertIsNone(self.price(deduped[1]))
+        self.assertIsNone(self.price(deduped[2]))
+        wsw_price = self.price(deduped[3])
+        assert wsw_price is not None
+        self.assertEqual(wsw_price.prices[0].price, Decimal("0.6188"))
+        # Conflicting unrestricted tariff pair stays unknown instead of guessing AC/DC order.
+        self.assertIsNone(self.price(deduped[4]))
 
     def test_enabled_sub_sources_order_and_exclusions(self) -> None:
         self.assertLess(

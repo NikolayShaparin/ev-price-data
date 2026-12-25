@@ -131,10 +131,13 @@ class UnlabelledPriceTest(PriceTestCase):
             self.assert_price(None, net, source="unlisted")
 
     def test_excluded_sub_source(self):
-        with patch.dict(vat.UNLABELLED_PRICES, {("ocpdb", "datex2_e_clearing_net"): vat.Reading(Tax.GROSS, "test")}):
+        with (
+            patch.dict(vat.EXCLUDED_SUB_SOURCES, {("ocpdb", "excluded_example"): "test"}),
+            patch.dict(vat.UNLABELLED_PRICES, {("ocpdb", "excluded_example"): vat.Reading(Tax.GROSS, "test")}),
+        ):
             for tax in Tax:
                 with self.subTest(tax):
-                    self.assert_price(None, tariff("0.40", tax=tax), source="ocpdb", sub_source="datex2_e_clearing_net")
+                    self.assert_price(None, tariff("0.40", tax=tax), source="ocpdb", sub_source="excluded_example")
             self.assert_price("0.40", tariff("0.40"), source="ocpdb", sub_source="datex2_chargecloud")
 
 
