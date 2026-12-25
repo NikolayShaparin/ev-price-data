@@ -1,0 +1,361 @@
+# Published format, schema 1
+
+The dataset is a set of static JSON files (UTF-8, no byte order mark) below one base URL:
+
+| Path | Content |
+|---|---|
+| `index.json` | Existing tiles with their hashes, sources with credits |
+| `all/9/<x>/<y>.json` | Every site in this map tile, with and without price |
+| `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
+
+All prices are ad-hoc prices, i.e. for paying without a contract, and include VAT.
+
+## Tiles
+
+`x` and `y` are those of the usual Web Mercator map tiles, with `y` counted from the north. With `n = 2^zoom` and the position in radians:
+
+```text
+x = floor(n * (lon / pi + 1) / 2)
+y = floor(n * (1 - asinh(tan(lat)) / pi) / 2)
+```
+
+- A site is in exactly one `all` tile, determined by its published `lat` and `lon`.
+- A site in a `fast` tile has the same record as in its `all` tile, including its slow classes. Only the values of `tariff` differ, because they are positions in the tariff list of the respective file.
+- A site has no ID. The combination of `lat`, `lon` and `operator` (ignoring case) is unique within a layer.
+
+## Conventions
+
+- **Absent** means: the field is missing. `null` is never written; treat it as absent.
+- **Prices** are integers in millionths of the currency unit: `490000` is 0.49.
+- **Times of day** are minutes since local midnight at the site, 0 to 1440.
+- **Moments** are UTC, written as `2026-12-25T03:10:00Z`.
+- **Countries** are ISO 3166-1 alpha-2 codes, **currencies** ISO 4217 codes, **time zones** IANA names.
+- The order of `tariffs` and of `classes` has a meaning, which is given below. The order of all other lists has none.
+
+## Tile file
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `schema` | integer | Version of this format | Never |
+| `timeZone` | string | Time zone of all sites that state none | Never |
+| `tariffs` | list of tariffs | Referred to by position, the first is 0. Can be empty | Never |
+| `sites` | list of sites | At least one | Never |
+
+### Site
+
+One operator at one position.
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `lat`, `lon` | number | Position in degrees, WGS 84, at most 5 decimals | Never |
+| `country` | string | Country in which the site is located | Never |
+| `timeZone` | string | Time zone of the site | `timeZone` of the file |
+| `operator` | string | Name of the operator, or its code if the source gives no name | Unknown |
+| `name` | string | Name of the site | Unknown |
+| `classes` | list of power classes | At least one. The most powerful comes first, those of unknown power last | Never |
+
+### Power class
+
+Points that have power, current, tariff and source in common. Several classes of a site can have the same power, for example if their prices differ.
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `kw` | number | Maximum power of each point in kW, above 0, at most one decimal | Unknown |
+| `current` | string | `AC` or `DC` | Unknown |
+| `points` | integer | Number of charging points, at least 1 | Never |
+| `tariff` | integer | Position in `tariffs` of this file | **No price is known** |
+| `source` | string | Key in `sources` of `index.json` | Never |
+| `updated` | string | Moment at which the source last changed or confirmed the data; the oldest one of the points | Unknown; use `updated` of the source |
+| `ids` | list of strings | IDs of the points for the live status, see below | No ID is known |
+
+**Speed**: a class is *fast* if `kw` is 50 or more. Every other class is *slow*, including 22 to 50 kW and unknown power.
+
+### Tariff
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `currency` | string | Currency of all prices and fees of the tariff | Never |
+| `prices` | list of prices | Prices per kWh, at least one | Never |
+| `fees` | list of fees | Fees in addition to the price per kWh | No fee is known |
+
+### Price
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `price` | integer | Price per kWh, above 0 | Never |
+| `days`, `start`, `end`, `validFrom`, `validUntil` | | When the price applies, see [Window](#window) | See there |
+
+- At any moment at most one price of a tariff applies.
+- If none applies, **the price is unknown at that moment**. It is not zero, and no other price of the tariff may be used instead.
+
+### Fee
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `kind` | string | See the table below | Never |
+| `price` | integer | Amount, 0 or more | Never |
+| `after` | integer | Minutes since the start of the session from which the fee applies. Always absent for `start` and `minimum` | 0 |
+| `step` | integer | The time is billed in started blocks of this many minutes, at least 2. `price` is still the amount per minute, so with `step` 15 each started quarter of an hour costs 15 times `price`. Always absent for `start` and `minimum` | 1 |
+| `days`, `start`, `end`, `validFrom`, `validUntil` | | When the fee applies, see [Window](#window) | See there |
+
+| `kind` | Charged |
+|---|---|
+| `start` | Once per session |
+| `minimum` | Not in addition: if energy and all other fees together cost less than this amount, the session costs this amount |
+| `minute` | For each minute of the session, whether the car is charging or not. With `after` above 0 this is a blocking fee |
+| `charging` | For each minute in which the car is charging |
+| `idle` | For each minute in which the car is connected but not charging |
+
+- Several fees of different kinds can apply at the same time. They are added, except `minimum`.
+- Of several fees of the **same** kind whose windows contain the moment, only the one with the highest `after` that has been reached applies. It replaces the others and is not added to them. A `price` of 0 therefore ends the fee before it.
+- A fee applies only within its window, like a price. A blocking fee can for example apply only on weekdays in the daytime, or only until a certain date.
+- `after` counts from the start of the session for every kind, also for `idle`: the fee is due for minutes without charging that come after this minute of the session. This is how the sources define it. The texts of some operators, however, say "after the end of charging" for the same fee. Clients should therefore use a wording that fits both, for example "when not charging, after 60 min".
+- If the price per kWh is unknown at a moment, the fees at that moment are unknown as well and are not listed.
+
+### Window
+
+Prices and fees contain these fields directly. All of them must be met.
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `days` | integer, 1 to 127 | Weekdays as a sum: Monday 1, Tuesday 2, Wednesday 4, Thursday 8, Friday 16, Saturday 32, Sunday 64 | 127, every day |
+| `start` | integer, 0 to 1439 | First minute | 0 |
+| `end` | integer, 1 to 1440 | The minute after the last one; always greater than `start` | 1440 |
+| `validFrom` | string | First moment | Already valid |
+| `validUntil` | string | The moment after the last one | No known end |
+
+Weekday and time are those of the calendar in the site's time zone. A window never crosses midnight: a price from Monday 22:00 to Tuesday 06:00 is written as two entries, one for Monday from 1320 and one for Tuesday until 360.
+
+### Example
+
+`all/9/272/177.json` with three invented sites. The first has fast points with a price that is higher on weekdays from 08:00 to 20:00, and slow points with a starting fee and a blocking fee after four hours that applies in the daytime. The second has no known price. The third costs at least 1.00 per session, 0.05 per minute while charging, and 0.20 per minute while not charging after half an hour, billed in blocks of 15 minutes. The published files contain no line breaks or indentation.
+
+```json
+{
+  "schema": 1,
+  "timeZone": "Europe/Berlin",
+  "tariffs": [
+    {
+      "currency": "EUR",
+      "prices": [
+        {"price": 590000, "days": 31, "end": 480},
+        {"price": 590000, "days": 96},
+        {"price": 690000, "days": 31, "start": 480, "end": 1200},
+        {"price": 590000, "days": 31, "start": 1200}
+      ]
+    },
+    {
+      "currency": "EUR",
+      "prices": [{"price": 490000}],
+      "fees": [
+        {"kind": "start", "price": 350000},
+        {"kind": "minute", "price": 100000, "after": 240, "start": 480, "end": 1200}
+      ]
+    },
+    {
+      "currency": "EUR",
+      "prices": [{"price": 550000}],
+      "fees": [
+        {"kind": "minimum", "price": 1000000},
+        {"kind": "charging", "price": 50000},
+        {"kind": "idle", "price": 200000, "after": 30, "step": 15}
+      ]
+    }
+  ],
+  "sites": [
+    {
+      "lat": 48.1351,
+      "lon": 11.582,
+      "country": "DE",
+      "operator": "Example Energie",
+      "name": "Marktplatz",
+      "classes": [
+        {
+          "kw": 150,
+          "current": "DC",
+          "points": 2,
+          "tariff": 0,
+          "source": "ocpdb/example",
+          "updated": "2026-12-24T22:15:00Z",
+          "ids": ["DE*EXA*E100*1", "DE*EXA*E100*2"]
+        },
+        {
+          "kw": 22,
+          "current": "AC",
+          "points": 1,
+          "tariff": 1,
+          "source": "ocpdb/example",
+          "updated": "2026-12-24T22:15:00Z",
+          "ids": ["DE*EXA*E200*1"]
+        }
+      ]
+    },
+    {
+      "lat": 48.14012,
+      "lon": 11.55811,
+      "country": "DE",
+      "operator": "Beispielwerke",
+      "classes": [{"points": 2, "source": "ocpdb/example"}]
+    },
+    {
+      "lat": 48.15,
+      "lon": 11.6,
+      "country": "DE",
+      "operator": "Musterstrom",
+      "classes": [{"kw": 11, "points": 1, "tariff": 2, "source": "ocpdb/example"}]
+    }
+  ]
+}
+```
+
+`fast/6/34/22.json` contains only the first site, because the others have no priced fast class:
+
+```json
+{
+  "schema": 1,
+  "timeZone": "Europe/Berlin",
+  "tariffs": [
+    {
+      "currency": "EUR",
+      "prices": [
+        {"price": 590000, "days": 31, "end": 480},
+        {"price": 590000, "days": 96},
+        {"price": 690000, "days": 31, "start": 480, "end": 1200},
+        {"price": 590000, "days": 31, "start": 1200}
+      ]
+    },
+    {
+      "currency": "EUR",
+      "prices": [{"price": 490000}],
+      "fees": [
+        {"kind": "start", "price": 350000},
+        {"kind": "minute", "price": 100000, "after": 240, "start": 480, "end": 1200}
+      ]
+    }
+  ],
+  "sites": [
+    {
+      "lat": 48.1351,
+      "lon": 11.582,
+      "country": "DE",
+      "operator": "Example Energie",
+      "name": "Marktplatz",
+      "classes": [
+        {
+          "kw": 150,
+          "current": "DC",
+          "points": 2,
+          "tariff": 0,
+          "source": "ocpdb/example",
+          "updated": "2026-12-24T22:15:00Z",
+          "ids": ["DE*EXA*E100*1", "DE*EXA*E100*2"]
+        },
+        {
+          "kw": 22,
+          "current": "AC",
+          "points": 1,
+          "tariff": 1,
+          "source": "ocpdb/example",
+          "updated": "2026-12-24T22:15:00Z",
+          "ids": ["DE*EXA*E200*1"]
+        }
+      ]
+    }
+  ]
+}
+```
+
+## `index.json`
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `schema` | integer | Version of this format; the same in all files | Never |
+| `created` | string | Moment at which the dataset was created | Never |
+| `licence` | string | SPDX identifier of the dataset's licence | Never |
+| `licenceUrl` | string | Text of that licence | Never |
+| `tiles` | object | Path of each existing tile file, and the hash of its content | Never |
+| `sources` | object | Key of each source that occurs in the tiles, and its description | Never |
+
+- **Hash**: the first 16 hexadecimal digits, in lower case, of the SHA-256 of the uncompressed file. A stored tile with the same hash is still up to date.
+- **No entry** in `tiles` means that the area contains no site of this layer. Such a file does not exist and need not be requested.
+
+### Source
+
+The key is `<source>`, or `<source>/<part>` for a source that collects the data of several providers. The part before the first slash decides which interface gives the live status.
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `name` | string | Name to be shown | Never |
+| `credit` | string | Credit that must be shown | Never |
+| `licence` | string | Name or SPDX identifier of the licence | Never |
+| `licenceUrl` | string | Text or statement of the terms | No link is known |
+| `updated` | string | Moment to which the source's data refers. It stays unchanged while an earlier result is used again | Never |
+| `points` | integer | Charging points from this source | Never |
+| `pricedPoints` | integer | Those among them with a tariff | Never |
+
+### Example
+
+```json
+{
+  "schema": 1,
+  "created": "2026-12-25T03:10:00Z",
+  "licence": "ODbL-1.0",
+  "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+  "tiles": {
+    "all/9/272/177.json": "5f0c1d7a92be4438",
+    "fast/6/34/22.json": "c83a60e1b7f52d09"
+  },
+  "sources": {
+    "ocpdb/example": {
+      "name": "Example Energie via OCPDB",
+      "credit": "Example Energie, MobiData BW",
+      "licence": "CC-BY-4.0",
+      "licenceUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "updated": "2026-12-25T02:40:00Z",
+      "points": 5,
+      "pricedPoints": 3
+    }
+  }
+}
+```
+
+## Rules for clients
+
+**Reading**
+
+- Ignore unknown fields.
+- If `schema` is higher than the known one, do not use the file. It is raised whenever a client for the earlier version could show a wrong price, for example for a new kind of condition. New optional fields that cannot do so are added without raising it.
+- If any part of a tariff is unreadable, including an unknown `kind` of fee, treat the whole tariff as absent: the remaining parts could give a wrong price. The same applies if `tariff` is not a position in `tariffs`, or if the time zone is unknown.
+- If a site has no usable position, skip it. If another field has an unusable value, treat it as absent.
+- A tile can be newer or older than the index just after a publication. If its hash differs from the index, it can be used, but the index should be loaded again.
+
+**Price at a moment**
+
+1. Drop all entries of `prices` whose `validFrom` is later than the moment or whose `validUntil` is not later than it.
+2. Convert the moment to weekday and minute in the site's time zone.
+3. The entry whose `days` contain the weekday and for which `start <= minute < end` gives the price. If there is none, the price is unknown.
+
+Step 1 comes first because entries with different validity can cover the same weekday and minute. After it, no two entries overlap.
+
+**Fees at a moment**
+
+`minute` is here the number of minutes since the start of the session.
+
+1. Drop all entries of `fees` whose window does not contain the moment, with the same steps as for prices.
+2. For each `kind`, drop the entries whose `after` is higher than `minute`, and take the one with the highest `after` among the rest. If none is left, there is no such fee.
+3. A fee found this way with `price` 0 means that there is no longer such a fee.
+
+For example, `minute` fees of 100000 with `after` 60 and of 0 with `after` 260 mean: free for one hour, then 0.10 per minute, and free again from minute 260.
+
+**Fees beside the price**
+
+A fee is due in every session, and should be recognisable beside the price (for example as "+"), if it applies at the moment and is above 0 and one of these:
+
+- `start`
+- `minute` or `charging` with `after` 0 (absent)
+
+All others belong in the details: `minute` and `charging` with a higher `after` (blocking fees) and `idle` can be avoided, and `minimum` matters only for very short sessions.
+
+**Live status**
+
+`ids` are written as in the source's own live status. Before comparing, remove everything except ASCII letters and digits on both sides and ignore case. The number of IDs can be lower than `points`.

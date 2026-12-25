@@ -1,0 +1,97 @@
+import tempfile
+import unittest
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+from ev_price_data.download import ATTEMPTS, LONGEST_PAUSE_SECONDS, USER_AGENT, DownloadError, download
+
+type Answer = tuple[int, dict[str, str], bytes]
+COMPLETE: Answer = (200, {}, b"content")
+
+
+class DownloadTest(unittest.TestCase):
+    def setUp(self):
+        self.answers: list[Answer] = []
+        self.agents: list[str | None] = []
+        self.pauses: list[float] = []
+        test = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                test.agents.append(self.headers["User-Agent"])
+                status, headers, body = test.answers.pop(0)
+                self.send_response(status)
+                for name, value in ({"Content-Length": str(len(body))} | headers).items():
+                    self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.url = f"http://127.0.0.1:{server.server_port}/file"
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.target = Path(directory.name, "file.csv")
+
+    def download(self, *answers: Answer) -> None:
+        self.answers[:] = answers
+        download(self.url, self.target, sleep=self.pauses.append)
+
+    def test_file_and_user_agent(self):
+        self.download(COMPLETE)
+        self.assertEqual(b"content", self.target.read_bytes())
+        self.assertEqual([USER_AGENT], self.agents)
+        self.assertEqual([], self.pauses)
+
+    def test_redirect_is_followed(self):
+        self.download((302, {"Location": "/other"}, b""), COMPLETE)
+        self.assertEqual(b"content", self.target.read_bytes())
+
+    def test_requested_pause_is_kept(self):
+        date = format_datetime(datetime.now(UTC) + timedelta(seconds=60), usegmt=True)
+        self.download((429, {"Retry-After": "7"}, b""), (503, {"Retry-After": date}, b""), COMPLETE)
+        self.assertEqual(7, self.pauses[0])
+        self.assertAlmostEqual(60, self.pauses[1], delta=5)
+
+    def test_pauses_grow_without_request_from_the_server(self):
+        self.download((500, {}, b""), (502, {"Retry-After": "soon"}, b""), COMPLETE)
+        self.assertEqual([5, 10], self.pauses)
+
+    def test_attempts_are_limited(self):
+        with self.assertRaises(DownloadError):
+            self.download(*[(503, {}, b"")] * (ATTEMPTS + 1))
+        self.assertEqual(1, len(self.answers))
+        self.assertEqual(ATTEMPTS - 1, len(self.pauses))
+
+    def test_too_long_pause_ends_the_download(self):
+        with self.assertRaises(DownloadError):
+            self.download((429, {"Retry-After": str(LONGEST_PAUSE_SECONDS + 1)}, b""), COMPLETE)
+        self.assertEqual([], self.pauses)
+
+    def test_other_errors_are_not_repeated(self):
+        with self.assertRaises(DownloadError):
+            self.download((404, {}, b""), COMPLETE)
+        self.assertEqual(1, len(self.answers))
+
+    def test_incomplete_file_is_loaded_again(self):
+        self.download((200, {"Content-Length": "100"}, b"part"), COMPLETE)
+        self.assertEqual(b"content", self.target.read_bytes())
+
+    def test_failure_keeps_the_previous_file(self):
+        self.target.write_bytes(b"previous")
+        with self.assertRaises(DownloadError):
+            self.download((404, {}, b""))
+        self.assertEqual([self.target], list(self.target.parent.iterdir()))
+        self.assertEqual(b"previous", self.target.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()
