@@ -86,7 +86,7 @@ Where a source leaves something open, a table states how it is read, with the re
 | `VAT_READINGS` in `sources/netherlands.py` | Which Dutch operators' amounts are not read as OCPI defines them |
 | `VAT_READINGS` in `sources/switzerland.py` | Which Swiss operators' amounts are not read as `tax_included` says |
 | `APPROXIMATE_PRICES` in `prices.py` | Whose prices are published as approximate: Vattenfall InCharge (`NL*NUO`, price of its charging card) and E-Flux by Road (`NL*EFL`, probably with a roaming surcharge) |
-| `_CONFIRMED_PRICES` in `sources/germany.py` | Which prices of Eco-Movement in Germany are used: only those equal to the price that the operator itself publishes for paying without a contract. All others are unknown. The log counts, per operator, the prices that differ from the table, which then needs a new check |
+| `_CONFIRMED_PRICES` in `sources/germany.py` | Which prices of Eco-Movement in Germany are used: only those equal to the price that the operator itself publishes for paying without a contract. Where the source is up to 1 ct lower, the price of the operator is published. All others are unknown. The log counts, per operator, the prices that differ from the table, which then needs a new check |
 | `_DOUBTED_PRICES` in `sources/germany.py` | Which operators' prices are unknown in the other German sources too |
 | `REGULAR_TARIFFS_IN_USE` in `prices.py` | At which operators the OCPI type `REGULAR` applies without a contract: Fastned in Switzerland (`CH*FAS`). At all others it is not used |
 | `MAX_EUR_PER_FEE` in `prices.py` | Above which amount a fee is taken for an error |
