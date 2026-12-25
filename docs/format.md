@@ -274,6 +274,7 @@ Weekday and time are those of the calendar in the site's time zone. A window nev
 | `created` | string | Moment at which the dataset was created | Never |
 | `licence` | string | SPDX identifier of the dataset's licence | Never |
 | `licenceUrl` | string | Text of that licence | No link is known |
+| `sites` | integer | Number of sites in all `all` tiles together | Never |
 | `tiles` | object | Path of each existing tile file, and the hash of its content | Never |
 | `sources` | object | Key of each source that occurs in the tiles, and its description | Never |
 
@@ -303,6 +304,7 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
   "created": "2026-12-25T03:10:00Z",
   "licence": "ODbL-1.0",
   "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+  "sites": 3,
   "tiles": {
     "all/10/544/355.json": "5f0c1d7a92be4438",
     "fast/6/34/22.json": "c83a60e1b7f52d09"

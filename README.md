@@ -5,7 +5,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - Prices include VAT. An uncertain, implausible or contradictory price is published as unknown.
 - Tesla sites are not included.
 
-**Status**: the site model, the price rules, the writer of the files and the adapters for France and the Netherlands exist. Further adapters, the complete run and the publication are still missing.
+**Status**: the site model, the price rules, the writer of the files, the safeguards and the adapters for France and the Netherlands exist. Further adapters, the complete run and the publication are still missing.
 
 ## Layout
 
@@ -19,18 +19,32 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/duplicates.py` | Makes sure that a charger from several sources is published once |
 | `ev_price_data/tiles.py` | Writes sites as records of a tile file |
 | `ev_price_data/dataset.py` | Writes all files: the tiles by map area and `index.json` with the credits |
+| `ev_price_data/history.py` | Keeps the last good result of each source, and decides when it replaces a new one |
+| `ev_price_data/checks.py` | Checks a written dataset before it is published |
 | `ev_price_data/sources/` | One adapter per source |
 | `docs/format.md` | The published files, for authors of clients |
 | `tests/` | Unit tests with hand-written data |
 
 ## Order of the steps
 
-1. Read the points of all sources, the preferred source first.
+For each source, on its own, so that the failure of one does not affect another:
+
+1. Read its points.
 2. `without_tesla`: decides by operator name, party, EVSE ID and source, never by the name of the site.
-3. `without_duplicates`: keeps each EVSE ID from the first source that contains it.
-4. `build_sites`: combines the points into sites and determines their prices.
-5. `without_covered_register_entries`: leaves out entries without a price if they come from a source marked as a register and a priced charger of the same speed is within 100 m.
-6. `write_dataset`: writes into an empty or new directory. It never deletes or replaces a file. The same input always gives the same bytes.
+3. Count its sites and its points with a price.
+4. `history.load`, then `history.choose` with the new result, or without one if reading failed. It returns the points to use, the time of their data, the reason for the log, and the history to save. A history that cannot be loaded counts as none.
+5. `history.save`.
+
+Then with the points of all sources, the preferred source first:
+
+6. `without_tesla` again, because a result of an earlier run can be older than the rule.
+7. `without_duplicates`: keeps each EVSE ID from the first source that contains it.
+8. `build_sites`: combines the points into sites and determines their prices.
+9. `without_covered_register_entries`: leaves out entries without a price if they come from a source marked as a register and a priced charger of the same speed is within 100 m.
+10. `write_dataset`: writes into an empty or new directory. It never deletes or replaces a file. The same input always gives the same bytes.
+11. `check_dataset`: if it reports an error, nothing is published.
+
+The history files are published with the dataset, and `check_dataset` is told their paths. A source without a usable new result keeps its last good one with its data time. After 14 days its chargers stay, without prices. The rules, also for a source that has become smaller for good, are described in `history.py`.
 
 ## Tables with decisions
 

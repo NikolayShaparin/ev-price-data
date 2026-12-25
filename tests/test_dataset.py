@@ -66,6 +66,7 @@ class WriteDatasetTest(unittest.TestCase):
                 "created": "2026-07-01T12:00:00Z",
                 "licence": "ODbL-1.0",
                 "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+                "sites": 1,
                 "tiles": hashes,
                 "sources": {
                     "test": {

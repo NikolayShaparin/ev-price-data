@@ -88,6 +88,7 @@ def write_dataset(
         created=timestamp(created),
         licence=licence.name,
         licenceUrl=licence.url,
+        sites=len(ordered),
         tiles={path: content_hash(files[path]) for path in sorted(files)},
         sources=source_records,
     )
