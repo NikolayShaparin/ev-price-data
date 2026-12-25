@@ -187,13 +187,13 @@ class GermanyTest(unittest.TestCase):
             tariffs=[
                 tariff(
                     "1",
-                    "datex2_ecomovement",
+                    "datex2_enbw",
                     component(0.5, tax_included=False, taxes=[{"name": "VAT", "percentage": "0.19"}]),
                     tax_included="YES",
                 )
             ],
-            associations=[association("1", "datex2_ecomovement", "1001")],
-            locations={"datex2_ecomovement": [location("L1", "datex2_ecomovement")]},
+            associations=[association("1", "datex2_enbw", "1001")],
+            locations={"datex2_enbw": [location("L1", "datex2_enbw")]},
         )
         # Component tax_included=False overrides tariff-level "YES".
         self.assertEqual(point.tariffs[0].components[0].tax, Tax.NET)
@@ -206,12 +206,12 @@ class GermanyTest(unittest.TestCase):
             tariffs=[
                 tariff(
                     "1",
-                    "datex2_ecomovement",
+                    "datex2_enbw",
                     component(0.5, tax_included=False, taxes=[{"name": "VAT", "percentage": "0"}]),
                 )
             ],
-            associations=[association("1", "datex2_ecomovement", "1001")],
-            locations={"datex2_ecomovement": [location("L1", "datex2_ecomovement")]},
+            associations=[association("1", "datex2_enbw", "1001")],
+            locations={"datex2_enbw": [location("L1", "datex2_enbw")]},
         )
         self.assertIsNone(self.price(point))
 
@@ -254,13 +254,13 @@ class GermanyTest(unittest.TestCase):
             tariffs=[
                 tariff(
                     "1",
-                    "datex2_ecomovement",
+                    "datex2_enbw",
                     component(0.5, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}]),
                     component(7.2, kind=None, tax_included=False),
                 )
             ],
-            associations=[association("1", "datex2_ecomovement", "1001")],
-            locations={"datex2_ecomovement": [location("L1", "datex2_ecomovement")]},
+            associations=[association("1", "datex2_enbw", "1001")],
+            locations={"datex2_enbw": [location("L1", "datex2_enbw")]},
         )
         self.assertIn("missing component type", point.tariffs[0].unsupported)
         self.assertIsNone(self.price(point))
@@ -304,7 +304,7 @@ class GermanyTest(unittest.TestCase):
     def test_e_clearing_net_prefixes_pairs_and_ecomovement_preference(self) -> None:
         points = self.read(
             tariffs=[
-                tariff("1", "datex2_ecomovement", component(0.50, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}])),
+                tariff("1", "datex2_ecomovement", component(0.5798, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}])),
                 tariff("2", "datex2_e_clearing_net", component(0.52, tax_included=False), tax_included="NO"),
                 tariff("3", "datex2_e_clearing_net", component(0.378, tax_included=False), tax_included="NO"),
                 tariff("4", "datex2_e_clearing_net", component(0.513, tax_included=False), tax_included="NO"),
@@ -319,7 +319,7 @@ class GermanyTest(unittest.TestCase):
                 association("4", "datex2_e_clearing_net", "2006"),
             ],
             locations={
-                "datex2_ecomovement": [location("L1", "datex2_ecomovement", "1001", "DE*GFX*E1")],
+                "datex2_ecomovement": [location("L1", "datex2_ecomovement", "1001", "DE*GFX*E1", operator_name="Fastned")],
                 "datex2_e_clearing_net": [
                     location("L2", "datex2_e_clearing_net", "2002", "DE*GFX*E1"),
                     location("L3", "datex2_e_clearing_net", "2003", "DE*GFX*E2"),
@@ -344,7 +344,7 @@ class GermanyTest(unittest.TestCase):
         self.assertEqual(self.problems["point: e-clearing.net surcharged prefix"], 3)
         eco_price = self.price(deduped[0])
         assert eco_price is not None
-        self.assertEqual(eco_price.prices[0].price, Decimal("0.5950"))
+        self.assertEqual(eco_price.prices[0].price, Decimal("0.6900"))
         self.assertIsNone(self.price(deduped[1]))
         self.assertIsNone(self.price(deduped[2]))
         wsw_price = self.price(deduped[3])
@@ -404,7 +404,7 @@ class GermanyTest(unittest.TestCase):
             "8": ("DE*ELI*E8", "Some name"),
             "9": ("NLLMSE1000000009*1", "Ecotap"),
         }
-        sources = ("datex2_ecomovement", "datex2_e_clearing_net")
+        sources = ("datex2_enbw", "datex2_e_clearing_net")
         points = self.read(
             tariffs=[
                 tariff("1", source, component(0.5, tax_included=False, taxes=[{"name": "VAT", "percentage": "19"}]))
@@ -421,11 +421,124 @@ class GermanyTest(unittest.TestCase):
         )
         deduped = list(without_duplicates(points, self.problems))
         self.assertEqual([p.point_id for p in deduped], list(listed))
-        self.assertEqual({p.source_key for p in deduped}, {"ocpdb/datex2_ecomovement"})
+        self.assertEqual({p.source_key for p in deduped}, {"ocpdb/datex2_enbw"})
         self.assertEqual([p.point_id for p in deduped if self.price(p) is not None], ["9"])
         self.assertEqual([p.point_id for p in points if self.price(p) is not None], ["9", "9"])
         for operator, count in {"Aral pulse": 4, "TEAG": 4, "ENTEGA": 2, "JOLT": 4, "Eliso": 2}.items():
             self.assertEqual(self.problems[f"point: price of {operator} doubted"], count, operator)
+
+    def priced(
+        self,
+        net: float,
+        operator: str,
+        *,
+        kw: float = 150,
+        power_type: str = "DC",
+        evse_id: str = "DE*ABC*E1",
+        source: str = "datex2_ecomovement",
+        now: datetime = NOW,
+        more: tuple[dict[str, Any], ...] = (),
+    ) -> Decimal | None:
+        """The published price of a point with this net price."""
+        vat = {"tax_included": False, "taxes": [{"name": "VAT", "percentage": "19"}]}
+        [point] = self.read(
+            tariffs=[
+                tariff(
+                    "1",
+                    source,
+                    elements=[{"price_components": [component(net, **vat)]}]
+                    + [{**e, "price_components": [c | vat for c in e["price_components"]]} for e in more],
+                )
+            ],
+            associations=[association("1", source, "1001")],
+            locations={
+                source: [
+                    location(
+                        "L1",
+                        source,
+                        "1001",
+                        evse_id,
+                        power_w=int(kw * 1000),
+                        power_type=power_type,
+                        operator_name=operator,
+                    )
+                ]
+            },
+        )
+        result = price_of(point, now, {})
+        return None if result is None else result.prices[0].price
+
+    def test_ecomovement_publishes_confirmed_prices(self) -> None:
+        ac = "AC_3_PHASE"
+        for net, operator, kw, power_type, evse_id, gross in (
+            (0.504, "Allego", 7.4, ac, "DE*ALL*E1", "0.5998"),
+            (0.55, "Allego", 50, "DC", "DE*ALL*E1", "0.6545"),
+            (0.64, "ALLEGO", 300, "DC", "DE*ALL*E1", "0.7616"),
+            (0.4, "E-Werk Mittelbaden", 22, ac, "DE*EWM*E1", "0.4760"),
+            (0.55, "E-Werk Mittelbaden", 150, "DC", "DE*EWM*E1", "0.6545"),
+            (0.5798, "Fastned", 300, "DC", "DE*FAS*E1", "0.6900"),
+            (0.6018, "IONITY", 350, "DC", "DE*IOY*E1", "0.7161"),
+            (0.6379, "IONITY", 350, "DC", "DE*IOY*E1", "0.7591"),
+            (0.4034, "Kaufland", 22, ac, "DE*KDL*E1", "0.4800"),
+            (0.4622, "Kaufland", 120, "DC", "DE*KDL*E1", "0.5500"),
+            (0.4874, "Mer Germany", 22, ac, "DE*MER*E1", "0.5800"),
+            (0.4874, "Mer Germany", 49, "DC", "DE*MER*E1", "0.5800"),
+            (0.5798, "Mer Germany", 75, "DC", "DE*MER*E1", "0.6900"),
+            (0.6639, "Mer Germany", 400, "DC", "DE*MER*E1", "0.7900"),
+            (0.4958, "TotalEnergies", 50, "DC", "DE*TCB*E1", "0.5900"),
+            (0.6639, "TotalEnergies", 300, "DC", "DE*TCB*E1", "0.7900"),
+            (0.3949, "Vattenfall InCharge", 22, ac, "DE*VAT*E1", "0.4699"),
+        ):
+            with self.subTest(operator=operator, kw=kw, power_type=power_type, net=net):
+                price = self.priced(net, operator, kw=kw, power_type=power_type, evse_id=evse_id)
+                self.assertEqual(price, Decimal(gross))
+
+    def test_ecomovement_price_that_differs_from_the_confirmed_one_is_unknown_and_counted(self) -> None:
+        problem = "point: price of Allego differs from the one confirmed on 2026-12-25"
+        # 0.7699 and 0.75 are still within one cent of 0.76.
+        for net, gross in ((0.647, "0.7699"), (0.63026, "0.7500"), (0.6480, None), (0.6294, None), (0.42, None)):
+            with self.subTest(net=net):
+                self.assertEqual(self.priced(net, "Allego"), None if gross is None else Decimal(gross))
+                self.assertEqual(self.problems[problem], 1 if gross is None else 0)
+
+    def test_ecomovement_checks_every_price_of_a_point(self) -> None:
+        night = {"price_components": [component(0.3)], "restrictions": {"start_time": "22:00", "end_time": "06:00"}}
+        self.assertIsNone(self.priced(0.64, "Allego", more=(night,)))
+        fee = {"price_components": [component(6.0, kind="TIME")], "restrictions": {"min_duration": 3600}}
+        self.assertEqual(self.priced(0.64, "Allego", more=(fee,)), Decimal("0.7616"))
+
+    def test_ecomovement_price_is_unknown_without_a_confirmed_one(self) -> None:
+        for reason, operator, net, kw, evse_id in (
+            ("operator not listed", "reev GmbH", 0.64, 150, "DE*ALL*E1"),
+            ("operator not listed", "Aral pulse", 0.66387, 150, "DE*BPE*E1"),
+            ("name only begins alike", "Allego Partner", 0.64, 150, "DE*ALL*E1"),
+            ("power class not listed", "Kaufland", 0.4622, 150, "DE*KDL*E1"),
+            ("power class not listed", "TotalEnergies", 0.6639, 100, "DE*TCB*E1"),
+            ("price of a customer", "TotalEnergies", 0.6639, 300, "DE*DES*E1"),
+            ("an offer at some sites", "Vattenfall InCharge", 0.3277, 150, "DE*VAT*E1"),
+            ("minimum is not in the source", "ORLEN Deutschland", 0.5798, 150, "DE*ODE*E1"),
+        ):
+            with self.subTest(reason, operator=operator):
+                self.assertIsNone(self.priced(net, operator, kw=kw, evse_id=evse_id))
+                self.assertEqual(self.problems["point: price not confirmed by the operator"], 1)
+
+    def test_ecomovement_price_of_another_power_class_is_unknown(self) -> None:
+        self.assertIsNone(self.priced(0.5798, "Mer Germany", kw=400))
+        self.assertIsNone(self.priced(0.55, "Allego", kw=150))
+
+    def test_confirmed_price_ends_when_the_operator_changes_it(self) -> None:
+        before = datetime(2026, 12, 31, 22, 59, tzinfo=UTC)
+        after = datetime(2026, 12, 31, 23, tzinfo=UTC)
+        self.assertEqual(self.priced(0.4622, "Kaufland", kw=120, now=before), Decimal("0.5500"))
+        self.assertIsNone(self.priced(0.4622, "Kaufland", kw=120, now=after))
+        self.assertIsNone(self.priced(0.4454, "Kaufland", kw=120, now=after))
+        self.assertEqual(self.priced(0.64, "Allego", now=after), Decimal("0.7616"))
+
+    def test_other_sub_sources_need_no_confirmed_price(self) -> None:
+        for source in ("datex2_enbw", "datex2_e_clearing_net"):
+            for operator in ("reev GmbH", "Allego", "Vattenfall InCharge"):
+                with self.subTest(source=source, operator=operator):
+                    self.assertEqual(self.priced(0.5, operator, source=source), Decimal("0.5950"))
 
     def kept(self, positions: dict[str, tuple[float, float]]) -> list[str]:
         """The names of the positions whose points are read."""

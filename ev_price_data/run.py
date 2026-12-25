@@ -493,8 +493,8 @@ def _build_dataset(
         except Exception as error:  # One source failing must never affect another source.
             failure = f"{type(error).__name__}: {error}"
             log(f"[{adapter.name}] failed: {failure}")
-        if problems:
-            log(f"[{adapter.name}] problems: {dict(problems)}")
+        for problem, count in sorted(problems.items()):
+            log(f"[{adapter.name}] {problem}: {count}")
 
         drop_ok = "all" in accept_drop or adapter.name in accept_drop
         usable = new_result is not None and bool(new_result.points) and bool(new_result.counts.sites)

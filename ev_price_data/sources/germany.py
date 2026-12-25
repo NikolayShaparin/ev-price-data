@@ -11,7 +11,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time as day_time
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from zoneinfo import ZoneInfo
 
 from .. import ocpi
 from ..download import TIMEOUT_SECONDS, USER_AGENT, DownloadError
@@ -34,6 +35,7 @@ from ..model import (
     normalise_evse_id,
 )
 from ..outline import is_inside_or_near
+from ..vat import including_vat, reading_of_unlabelled
 from .germany_outline import OUTLINE
 
 SOURCE = "ocpdb"
@@ -99,8 +101,9 @@ class _Doubted(NamedTuple):
     """Starts of the operator name, in lower case."""
 
 
-# Operators whose prices contradict what they publish themselves, for reasons not yet known. All their
-# prices are unknown, in every sub-source, so that no other listing of the same charger brings them back.
+# Operators whose prices in datex2_ecomovement contradict what they publish themselves, for reasons not yet
+# known. That sub-source has the stricter list below. The rows here make their prices unknown in all other
+# sub-sources too, so that no other listing of the same charger brings them back.
 # The amounts are in EUR/kWh, as read on 2026-12-25 from datex2_ecomovement and from the operator. Remove
 # a row once the difference is explained.
 _DOUBTED_PRICES = (
@@ -115,6 +118,58 @@ _DOUBTED_PRICES = (
     _Doubted("JOLT", ("DEJEG",), ("jolt",)),
     # 0.5296 against 0.59 and 0.64 in Eliso's own feed.
     _Doubted("Eliso", ("DEELI",), ("eliso",)),
+)
+
+
+class _Confirmed(NamedTuple):
+    """A price including VAT that an operator publishes for paying without a contract."""
+
+    operator: str
+    """The whole name, in any case."""
+    checked: date
+    """When the price was compared with the one the operator publishes."""
+    current: Current | None
+    """None for both."""
+    prices: tuple[Decimal, ...]
+    """In EUR/kWh."""
+    from_kw: float = 0
+    below_kw: float = math.inf
+    prefix: str = ""
+    """Start of the normalised EVSE ID, if the price is not confirmed for all points of the operator."""
+    until: date | None = None
+    """The first local day on which the price is no longer valid, if known."""
+
+
+_CONFIRMED_SUB_SOURCE = "datex2_ecomovement"
+_CONFIRMED_TOLERANCE = Decimal("0.01")
+_CHECKED = date(2026, 12, 25)
+
+# The only prices used from datex2_ecomovement, because many others there differ from what the operators
+# charge without a contract. If the price of a point differs from the one here, it is unknown and counted.
+# Compare it with the operator's page then, and correct the row only if the operator confirms the new price.
+#
+# Left out although the amounts were found: Vattenfall DC, where 0.39 is an offer until 2026-12-31 at some
+# sites only, and ORLEN, whose minimum of 3.45 EUR per session is missing in the source.
+_CONFIRMED_PRICES = (
+    _Confirmed("Allego", _CHECKED, Current.AC, (Decimal("0.60"),)),
+    _Confirmed("Allego", _CHECKED, Current.DC, (Decimal("0.66"),), below_kw=51),
+    _Confirmed("Allego", _CHECKED, Current.DC, (Decimal("0.76"),), from_kw=51),
+    _Confirmed("E-Werk Mittelbaden", _CHECKED, Current.AC, (Decimal("0.476"),)),
+    _Confirmed("E-Werk Mittelbaden", _CHECKED, Current.DC, (Decimal("0.65"),)),
+    _Confirmed("Fastned", _CHECKED, None, (Decimal("0.69"),)),
+    # The price depends on the site. A fee for blocking may apply that the source does not state.
+    _Confirmed("IONITY", _CHECKED, Current.DC, (Decimal("0.72"), Decimal("0.76"))),
+    # Announced to fall on 2027-01-01. The new prices are not confirmed yet.
+    _Confirmed("Kaufland", _CHECKED, Current.AC, (Decimal("0.48"),), until=date(2027, 1, 1)),
+    _Confirmed("Kaufland", _CHECKED, Current.DC, (Decimal("0.55"),), below_kw=150, until=date(2027, 1, 1)),
+    _Confirmed("Mer Germany", _CHECKED, Current.AC, (Decimal("0.58"),), below_kw=50),
+    _Confirmed("Mer Germany", _CHECKED, Current.DC, (Decimal("0.58"),), below_kw=50),
+    _Confirmed("Mer Germany", _CHECKED, Current.DC, (Decimal("0.69"),), from_kw=50, below_kw=76),
+    _Confirmed("Mer Germany", _CHECKED, Current.DC, (Decimal("0.79"),), from_kw=76),
+    # Points with other prefixes are mostly at customers, who can have other prices.
+    _Confirmed("TotalEnergies", _CHECKED, Current.DC, (Decimal("0.59"),), below_kw=51, prefix="DETCB"),
+    _Confirmed("TotalEnergies", _CHECKED, Current.DC, (Decimal("0.79"),), from_kw=150, prefix="DETCB"),
+    _Confirmed("Vattenfall InCharge", _CHECKED, Current.AC, (Decimal("0.47"),)),
 )
 
 
@@ -380,10 +435,13 @@ def _point(
         used = (_UNKNOWN_TARIFF,)
     operator = location.get("operator") if isinstance(location.get("operator"), dict) else {}
     operator_name = _text(operator.get("name"))
-    if (doubted := _doubted_operator(evse_id, operator_name)) is not None:
+    if (
+        sub_source != _CONFIRMED_SUB_SOURCE
+        and (doubted := _doubted_operator(evse_id, operator_name)) is not None
+    ):
         problems[f"point: price of {doubted} doubted"] += 1
         used = (_UNKNOWN_TARIFF,)
-    return ChargingPoint(
+    point = ChargingPoint(
         source=SOURCE,
         sub_source=sub_source,
         country="DE",
@@ -400,6 +458,70 @@ def _point(
         updated=updated or _moment(evse.get("last_updated")),
         tariffs=used,
     )
+    return _with_confirmed_price(point, problems) if sub_source == _CONFIRMED_SUB_SOURCE else point
+
+
+def _with_confirmed_price(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
+    """The point with its price unknown unless it equals one of `_CONFIRMED_PRICES`, and only as long as that is valid.
+
+    Every price per kWh counts, including those that apply only at certain times or from a later date.
+    """
+    amounts = _energy_amounts(point)
+    if not amounts:
+        return point
+    confirmed = _confirmed_for(point)
+    if confirmed is None:
+        problems["point: price not confirmed by the operator"] += 1
+    elif not all(
+        amount is not None and any(abs(amount - price) <= _CONFIRMED_TOLERANCE for price in confirmed.prices)
+        for amount in amounts
+    ):
+        problems[f"point: price of {confirmed.operator} differs from the one confirmed on {confirmed.checked}"] += 1
+    elif confirmed.until is None:
+        return point
+    else:
+        problems[f"point: price of {confirmed.operator} confirmed only until {confirmed.until}"] += 1
+        # A limit and not a check of today's date, because an earlier result can be published later.
+        end = datetime.combine(confirmed.until, day_time(), ZoneInfo(point.time_zone))
+        return replace(
+            point, tariffs=tuple(replace(t, valid_until=_earlier(t.valid_until, end)) for t in point.tariffs)
+        )
+    return replace(point, tariffs=(_UNKNOWN_TARIFF,))
+
+
+def _confirmed_for(point: ChargingPoint) -> _Confirmed | None:
+    name = (point.operator or "").casefold()
+    for confirmed in _CONFIRMED_PRICES:
+        if (
+            name == confirmed.operator.casefold()
+            and confirmed.current in (None, point.current)
+            and point.power_kw is not None
+            and confirmed.from_kw <= point.power_kw < confirmed.below_kw
+            and (point.matching_id or "").startswith(confirmed.prefix)
+        ):
+            return confirmed
+    return None
+
+
+def _energy_amounts(point: ChargingPoint) -> set[Decimal | None]:
+    """All prices per kWh of the tariffs that can apply without a contract, including VAT. None is one that is unknown.
+
+    Empty if no price is stated at all.
+    """
+    unlabelled = reading_of_unlabelled(point.source, point.sub_source, point.party, point.operator)
+    stated = [
+        (component, component.tax or tariff.tax)
+        for tariff in point.tariffs
+        if tariff.use in (TariffUse.AD_HOC, TariffUse.UNSTATED)
+        for component in tariff.components
+        if component.kind is ComponentKind.ENERGY
+    ]
+    if all(component.price is None for component, _ in stated):
+        return set()
+    return {
+        None if c.price is None else including_vat(c.price, tax, c.vat_percent, point.country, unlabelled)
+        for c, tax in stated
+    }
 
 
 def _e_clearing_issue(evse_id: str | None) -> str | None:
