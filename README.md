@@ -6,7 +6,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A price that is known only for another way of paying is published as approximate, with the reason, for the listed operators only.
 - Tesla sites are not included.
 
-**Status**: the site model, the price rules, the writer of the files, the safeguards and the adapters for France, the Netherlands, Switzerland and Italy (locations only) exist. Further adapters, the complete run and the publication are still missing.
+**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany, Belgium, Switzerland (separate dataset outside ODbL) and Italy (locations only via OpenStreetMap), daily runner, and GitHub Pages workflow exist.
 
 ## Layout
 
@@ -15,6 +15,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/model.py` | What a source adapter delivers, and the published site |
 | `ev_price_data/prices.py` | Price rules |
 | `ev_price_data/vat.py` | VAT rates, and how to read prices that state neither gross nor net |
+| `ev_price_data/ocpi.py` | Shared OCPI parsing helpers |
 | `ev_price_data/sites.py` | Combines charging points into sites |
 | `ev_price_data/tesla.py` | Removes the points operated by Tesla |
 | `ev_price_data/duplicates.py` | Makes sure that a charger from several sources is published once |
@@ -22,7 +23,11 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/dataset.py` | Writes all files: the tiles by map area and `index.json` with the credits |
 | `ev_price_data/history.py` | Keeps the last good result of each source, and decides when it replaces a new one |
 | `ev_price_data/checks.py` | Checks a written dataset before it is published |
-| `ev_price_data/sources/` | One adapter per source |
+| `ev_price_data/download.py` | HTTP download helper with timeout and validation |
+| `ev_price_data/exchange_rates.py` | Loads ECB daily exchange rates |
+| `ev_price_data/run.py` | Runs the complete daily pipeline for the ODbL and SFOE datasets |
+| `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `germany`, `belgium`, `switzerland`, `italy`) |
+| `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `docs/format.md` | The published files, for authors of clients |
 | `tests/` | Unit tests with hand-written data |
 
