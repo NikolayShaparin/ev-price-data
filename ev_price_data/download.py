@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-USER_AGENT = "ev-price-data"
+USER_AGENT = "Python-urllib"
 TIMEOUT_SECONDS = 60
 """For connecting and for each read, not for the whole download."""
 ATTEMPTS = 4
