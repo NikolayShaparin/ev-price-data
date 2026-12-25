@@ -8,7 +8,7 @@ The dataset is a set of static JSON files (UTF-8, no byte order mark) below one 
 | `all/10/<x>/<y>.json` | Every site in this map tile, with and without price |
 | `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
 
-All prices are ad-hoc prices, i.e. for paying without a contract, and include VAT.
+All prices are ad-hoc prices, i.e. for paying without a contract, and include VAT. Prices that are known only for another way of paying are marked as [approximate](#approximate-prices).
 
 ## Tiles
 
@@ -78,6 +78,18 @@ Points that have power, current, tariff and source in common. Several classes of
 | `currency` | string | Currency of all prices and fees of the tariff | Never |
 | `prices` | list of prices | Prices per kWh, at least one | Never |
 | `fees` | list of fees | Fees in addition to the price per kWh | No fee is known |
+| `approximate` | string | Why the prices and fees are only [approximate](#approximate-prices) | They are what paying on the spot costs |
+
+### Approximate prices
+
+A tariff with `approximate` holds prices that are known only for another way of paying. A client should show them as approximate, for example "≈ 0.49?".
+
+| `approximate` | Meaning |
+|---|---|
+| `card` | Price for the operator's own charging card. Paying on the spot can cost a different amount |
+| `roaming` | Probably includes a surcharge for charging cards of other providers |
+
+A client treats any other value as approximate without a known reason; the rest of the tariff stays usable. Power classes never combine points with approximate and exact prices.
 
 ### Price
 
@@ -129,7 +141,7 @@ Weekday and time are those of the calendar in the site's time zone. A window nev
 
 ### Example
 
-`all/10/544/355.json` with three invented sites. The first has fast points with a price that is higher on weekdays from 08:00 to 20:00, and slow points with a starting fee and a blocking fee after four hours that applies in the daytime. The second has no known price. The third costs at least 1.00 per session, 0.05 per minute while charging, and 0.20 per minute while not charging after half an hour, billed in blocks of 15 minutes. The published files contain no line breaks or indentation.
+`all/10/544/355.json` with three invented sites. The first has fast points with a price that is higher on weekdays from 08:00 to 20:00, and slow points with a starting fee and a blocking fee after four hours that applies in the daytime. The second has no known price. The third costs at least 1.00 per session, 0.05 per minute while charging, and 0.20 per minute while not charging after half an hour, billed in blocks of 15 minutes; this price is that of the operator's charging card and therefore approximate. The published files contain no line breaks or indentation.
 
 ```json
 {
@@ -160,7 +172,8 @@ Weekday and time are those of the calendar in the site's time zone. A window nev
         {"kind": "minimum", "price": 1000000},
         {"kind": "charging", "price": 50000},
         {"kind": "idle", "price": 200000, "after": 30, "step": 15}
-      ]
+      ],
+      "approximate": "card"
     }
   ],
   "sites": [

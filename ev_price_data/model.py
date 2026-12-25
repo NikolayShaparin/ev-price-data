@@ -208,6 +208,15 @@ class Fee:
     """Fees per minute only: the time is billed in started blocks of this many minutes."""
 
 
+class Approximate(StrEnum):
+    """Why prices are only approximate: they are known for another way of paying than on the spot."""
+
+    CARD = "card"
+    """The price for the operator's own charging card. Paying on the spot can cost a different amount."""
+    ROAMING = "roaming"
+    """Probably includes a surcharge for charging cards of other providers."""
+
+
 @dataclass(frozen=True)
 class Tariff:
     """Prices including VAT. At a time that no energy price covers, the price is unknown."""
@@ -215,6 +224,8 @@ class Tariff:
     currency: str
     prices: tuple[EnergyPrice, ...]
     fees: tuple[Fee, ...] = ()
+    approximate: Approximate | None = None
+    """None for a price that is what paying on the spot costs."""
 
 
 @dataclass(frozen=True)

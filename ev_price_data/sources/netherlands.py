@@ -52,7 +52,6 @@ _OUTLINE = (
 )  # fmt: skip
 
 _NOT_CONFIRMED = "Neither a price including VAT nor one without VAT is confirmed by a published price of the operator."
-_NOT_AT_THE_SPOT = " The amounts are net, but it is not confirmed that they are what paying on the spot costs."
 
 VAT_READINGS: dict[str, Reading] = {
     "LNT": Reading(
@@ -64,11 +63,6 @@ VAT_READINGS: dict[str, Reading] = {
     "CKE": Reading(Tax.UNSTATED, _NOT_CONFIRMED + " The tariffs are probably outdated."),
     "PFG": Reading(Tax.UNSTATED, _NOT_CONFIRMED),
     "LEV": Reading(Tax.UNSTATED, _NOT_CONFIRMED),
-    "EFL": Reading(
-        Tax.UNSTATED,
-        "No VAT rate is stated." + _NOT_AT_THE_SPOT + " They seem to include a surcharge for roaming cards.",
-    ),
-    "NUO": Reading(Tax.UNSTATED, "All tariffs are of the type REGULAR." + _NOT_AT_THE_SPOT),
 }
 """Operators, by party, whose amounts are not read as OCPI defines them, with the reason.
 `UNSTATED` makes their prices unknown."""
@@ -288,15 +282,33 @@ def _tariff(raw: Mapping[str, Any]) -> _Tariff:
     ]
     if raw.get("min_price") is not None:
         components.append(ocpi.minimum_price(raw["min_price"], gross_must_exceed_net=False))
+    unsupported = {term for price in prices for term in _unsupported(price)}
+    if raw.get("party_id") == "EFL" and _has_dated_and_undated_energy(elements):
+        # Day-ahead tariffs publish hourly prices for one or two days plus an undated fallback;
+        # publishing the fallback once the dated prices end could be wrong.
+        unsupported.add("day-ahead price")
     tariff = RawTariff(
         currency=str(raw.get("currency") or ""),
         components=tuple(c for c in components if c is not None),
         use=ocpi.tariff_use(raw.get("type")),
         valid_from=_limit(raw.get("start_date_time")),
         valid_until=_limit(raw.get("end_date_time")),
-        unsupported=frozenset(term for price in prices for term in _unsupported(price)),
+        unsupported=frozenset(unsupported),
     )
     return _Tariff(tariff, _moment(raw.get("last_updated")))
+
+
+def _has_dated_and_undated_energy(elements: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether a tariff mixes dated energy prices with an undated fallback, as E-Flux does for day-ahead tariffs."""
+    has_dated = has_undated = False
+    for element in elements:
+        if not any(price.get("type") == "ENERGY" for price in element["price_components"]):
+            continue
+        restrictions = ocpi.restrictions_of(element)
+        has_start, has_end = bool(restrictions.get("start_date")), bool(restrictions.get("end_date"))
+        has_dated |= has_start and has_end
+        has_undated |= not has_start and not has_end
+    return has_dated and has_undated
 
 
 def _limit(text: Any) -> datetime | None:

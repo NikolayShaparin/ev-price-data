@@ -9,10 +9,12 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import Decimal
 from itertools import pairwise
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 from .model import (
     MINUTES_PER_DAY,
+    Approximate,
     ChargingPoint,
     ComponentKind,
     Conditions,
@@ -43,6 +45,29 @@ MAX_EUR_PER_FEE = {
 REGULAR_TARIFFS_IN_USE: dict[tuple[str, str], str] = {}
 """Operators whose tariffs of the type `REGULAR` apply without a contract, by source and party, with the reason.
 Such a tariff is used only at points that have no tariff marked as ad hoc."""
+
+
+class Marking(NamedTuple):
+    approximate: Approximate
+    reason: str
+
+
+APPROXIMATE_PRICES: dict[tuple[str, str], Marking] = {
+    ("ndw", "NL*NUO"): Marking(
+        Approximate.CARD,
+        "All tariffs are of the type REGULAR. With 21% added, they equal the operator's published rates for its"
+        " charging card (https://incharge.vattenfall.nl/en/our-network/our-rates). What guests pay is not published.",
+    ),
+    ("ndw", "NL*EFL"): Marking(
+        Approximate.ROAMING,
+        "The tariffs have no type, and many amounts look like a round price plus 0.03 without VAT. The operator"
+        " lists surcharges for roaming cards"
+        " (https://help.e-flux.io/en/articles/16453076-payment-fees-explained-scan2pay-tap2pay-and-roaming-cards).",
+    ),
+}
+"""Operators whose prices are known only for another way of paying, by source and party, with the evidence.
+Their prices are published as approximate, unless an ad-hoc tariff of the point is valid. The reason `CARD`
+also makes their `REGULAR` tariffs usable, as in `REGULAR_TARIFFS_IN_USE`."""
 
 _PRECISION = Decimal("0.0001")
 # Far above every price in any currency. Larger numbers could exceed what can be calculated.
@@ -154,6 +179,9 @@ def price_of(point: ChargingPoint, now: datetime, units_per_euro: Mapping[str, D
     period_starts = [now, *sorted(m for m in changes if m is not None and m > now)]
     weeks = [_week_at(moment, tariffs, units_per_euro) for moment in period_starts]
 
+    marking = APPROXIMATE_PRICES.get((point.source, point.party or ""))
+    if any(t.is_ad_hoc and _is_valid(t, now) for t in tariffs):
+        marking = None
     rates = {rate for week in weeks for day in week for *_, rate in day if rate is not None and rate != _UNKNOWN}
     currencies = {rate.currency for rate in rates}
     if len(currencies) != 1:
@@ -165,6 +193,7 @@ def price_of(point: ChargingPoint, now: datetime, units_per_euro: Mapping[str, D
             Fee(step.kind, step.price, step.after, window, step.step)
             for step, window in _windows(weeks, period_starts, lambda rate: rate.fees)
         ),
+        approximate=None if marking is None else marking.approximate,
     )
 
 
@@ -174,9 +203,12 @@ def _energy_prices(rate: _Rate) -> list[Decimal]:
 
 def _usable_tariffs(point: ChargingPoint) -> list[RawTariff]:
     uses = {TariffUse.AD_HOC, TariffUse.UNSTATED}
-    if (point.source, point.party) in REGULAR_TARIFFS_IN_USE and all(
-        t.use is not TariffUse.AD_HOC for t in point.tariffs
-    ):
+    operator = point.source, point.party or ""
+    marking = APPROXIMATE_PRICES.get(operator)
+    is_regular_in_use = operator in REGULAR_TARIFFS_IN_USE or (
+        marking is not None and marking.approximate is Approximate.CARD
+    )
+    if is_regular_in_use and all(t.use is not TariffUse.AD_HOC for t in point.tariffs):
         uses.add(TariffUse.REGULAR)
     return [t for t in point.tariffs if t.use in uses]
 

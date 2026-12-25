@@ -10,6 +10,7 @@ from typing import Any
 
 from ev_price_data.model import (
     EVERY_DAY,
+    Approximate,
     ChargingPoint,
     ComponentKind,
     Conditions,
@@ -313,9 +314,48 @@ class TariffTest(NetherlandsTest):
         self.assert_party_price("0.4235", "LNT", energy(0.4235, vat=None))
 
     def test_operators_with_unconfirmed_amounts(self):
-        for party in ("BPE", "CKE", "PFG", "LEV", "EFL", "NUO"):
+        for party in ("BPE", "CKE", "PFG", "LEV"):
             with self.subTest(party):
                 self.assert_party_price(None, party, energy(0.5))
+
+    def test_charging_card_price_is_approximate(self):
+        regular = tariff(element(energy(0.3817)), party_id="NUO", type="REGULAR")
+        result = price_of(self.point(regular, party_id="NUO"), NOW, {})
+        assert result is not None
+        self.assertEqual(Decimal("0.4619"), result.prices[0].price)
+        self.assertEqual(Approximate.CARD, result.approximate)
+
+    def test_amounts_without_rate_and_with_probable_roaming_surcharge(self):
+        result = self.price_of_party("EFL", energy(0.5, vat=None))
+        assert result is not None
+        self.assertEqual(Decimal("0.605"), result.prices[0].price)
+        self.assertEqual(Approximate.ROAMING, result.approximate)
+
+    def test_efl_day_ahead_tariff_with_undated_fallback_is_unknown(self):
+        day_ahead = tariff(
+            element(energy(0.27, vat=None), start_date="2026-01-01", end_date="2026-01-02"),
+            element(energy(0.73, vat=None)),
+            party_id="EFL",
+        )
+        self.assertIsNone(price_of(self.point(day_ahead, party_id="EFL"), NOW, {}))
+        # A replacement price that states its own start date is not a day-ahead fallback.
+        replaced = tariff(
+            element(energy(0.5, vat=None), start_date="2022-01-01", end_date="2025-01-01"),
+            element(energy(0.6, vat=None), start_date="2025-01-01"),
+            party_id="EFL",
+        )
+        result = price_of(self.point(replaced, party_id="EFL"), NOW, {})
+        assert result is not None
+        self.assertEqual(Decimal("0.726"), result.prices[0].price)
+        # Other operators with a dated element and an undated price are unaffected.
+        other = tariff(
+            element(energy(0.27), start_date="2026-01-01", end_date="2026-01-02"),
+            element(energy(0.5)),
+            party_id="ABC",
+        )
+        result = price_of(self.point(other, party_id="ABC"), NOW, {})
+        assert result is not None
+        self.assertEqual(Decimal("0.605"), result.prices[0].price)
 
     def test_operators_with_net_amounts(self):
         for party in ("VLN", "ENE", "ECT", "505"):

@@ -65,6 +65,7 @@ def _tariff(tariff: Tariff) -> Record:
         currency=tariff.currency,
         prices=[_price(price) for price in tariff.prices],
         fees=[_fee(fee) for fee in tariff.fees] or None,
+        approximate=tariff.approximate,
     )
 
 

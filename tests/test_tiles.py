@@ -4,8 +4,10 @@ import unittest
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
-from ev_price_data.model import ComponentKind, Current
+from ev_price_data import prices
+from ev_price_data.model import Approximate, ComponentKind, Current, TariffUse
 from ev_price_data.sites import build_sites
 from ev_price_data.tiles import tile_document, to_json
 
@@ -35,18 +37,29 @@ class TileTest(unittest.TestCase):
             component("1.00", ComponentKind.MINIMUM),
             component("0.05", ComponentKind.CHARGING),
             component("0.20", ComponentKind.IDLE, from_minute=30, step_seconds=900),
+            use=TariffUse.REGULAR,
         )
-        sites = build_sites(
-            [
-                point(fast, point_id="DE*EXA*E100*1", power_kw=150, current=Current.DC, **common),
-                point(fast, point_id="DE*EXA*E100*2", power_kw=150, current=Current.DC, **common),
-                point(slow, point_id="DE*EXA*E200*1", power_kw=22, current=Current.AC, **common),
-                *2 * [point(operator="Beispielwerke", latitude=48.14012, longitude=11.55811, **source)],
-                point(other_fees, operator="Musterstrom", latitude=48.15, longitude=11.6, power_kw=11, **source),
-            ],
-            NOW,
-            UNITS_PER_EURO,
-        )
+        card = {("ocpdb", "DE*MUS"): prices.Marking(Approximate.CARD, "test")}
+        with patch.dict(prices.APPROXIMATE_PRICES, card):
+            sites = build_sites(
+                [
+                    point(fast, point_id="DE*EXA*E100*1", power_kw=150, current=Current.DC, **common),
+                    point(fast, point_id="DE*EXA*E100*2", power_kw=150, current=Current.DC, **common),
+                    point(slow, point_id="DE*EXA*E200*1", power_kw=22, current=Current.AC, **common),
+                    *2 * [point(operator="Beispielwerke", latitude=48.14012, longitude=11.55811, **source)],
+                    point(
+                        other_fees,
+                        operator="Musterstrom",
+                        party="DE*MUS",
+                        latitude=48.15,
+                        longitude=11.6,
+                        power_kw=11,
+                        **source,
+                    ),
+                ],
+                NOW,
+                UNITS_PER_EURO,
+            )
         blocks = re.findall(r"```json\n(.*?)```", FORMAT.read_text(encoding="utf-8"), re.DOTALL)
         all_tile, fast_tile, _index = map(json.loads, blocks)
         self.maxDiff = None
@@ -55,6 +68,21 @@ class TileTest(unittest.TestCase):
         written_kinds = {fee["kind"] for part in document["tariffs"] for fee in part.get("fees", [])}
         self.assertEqual(set(ComponentKind) - {ComponentKind.ENERGY}, written_kinds)
         self.assertEqual(fast_tile, tile_document([site for site in sites if site.has_priced_fast_class]))
+
+    def test_approximate_and_exact_prices_do_not_share_a_power_class(self):
+        roaming = {("test", "DE*ABC"): prices.Marking(Approximate.ROAMING, "test")}
+        with patch.dict(prices.APPROXIMATE_PRICES, roaming):
+            [site] = build_sites(
+                [
+                    point(tariff("0.49"), party="DE*ABC", operator="A", power_kw=150),
+                    point(tariff("0.49", use=TariffUse.AD_HOC), party="DE*ABC", operator="A", power_kw=150),
+                ],
+                NOW,
+                UNITS_PER_EURO,
+            )
+        document = tile_document([site])
+        self.assertEqual(2, len(document["sites"][0]["classes"]))
+        self.assertEqual({None, "roaming"}, {t.get("approximate") for t in document["tariffs"]})
 
     def test_equal_tariffs_are_stored_once(self):
         sites = build_sites(

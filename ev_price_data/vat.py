@@ -27,6 +27,11 @@ UNLABELLED_PRICES: dict[SourceOrOperator, Reading] = {
         "A rate of 0% is stated. With 21% added, 4,698 of 4,715 stations equal the operator's own price list"
         " (https://qwello.nl/tarieven).",
     ),
+    ("ndw", None, "NL*EFL"): Reading(
+        Tax.NET,
+        "No rate is stated. The operator documents its tariffs as excluding VAT"
+        " (https://help.e-flux.io/en/articles/16453076-payment-fees-explained-scan2pay-tap2pay-and-roaming-cards).",
+    ),
     ("ndw", None, "NL*SGM"): Reading(
         Tax.NET,
         "Some tariffs state no rate. With 21% added, their fees equal those reported for two sites by ANWB.",

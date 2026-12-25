@@ -3,6 +3,7 @@
 Turns public data about charging stations into a dataset of ad-hoc prices, i.e. prices for paying without a contract. The dataset consists of small static files by map area, so that an app loads only what it shows.
 
 - Prices include VAT. An uncertain, implausible or contradictory price is published as unknown.
+- A price that is known only for another way of paying is published as approximate, with the reason, for the listed operators only.
 - Tesla sites are not included.
 
 **Status**: the site model, the price rules, the writer of the files, the safeguards and the adapters for France and the Netherlands exist. Further adapters, the complete run and the publication are still missing.
@@ -46,6 +47,16 @@ Then with the points of all sources, the preferred source first:
 
 The history files are published with the dataset, and `check_dataset` is told their paths. A source without a usable new result keeps its last good one with its data time. After 14 days its chargers stay, without prices. The rules, also for a source that has become smaller for good, are described in `history.py`.
 
+## Price rules
+
+`prices.py` describes them in detail. Some of them accept a small inaccuracy or correct what a source states:
+
+- **Energy steps**: rounding the energy up in steps of up to 1 kWh is ignored. A larger step makes the price unknown.
+- **Limit of 24 hours**: a price per kWh that is limited to the first 24 hours of a session or longer counts as unlimited.
+- **Fee of 0 before a later fee**: some operators list 0 from the start of the session and then a fee from a later minute. The 0 ends where that fee starts.
+- **VAT by operator**: how amounts without a label are read, and where an operator's amounts are not read as its source's format defines them, is decided per operator in the tables below.
+- **Approximate prices**: at a point of a listed operator, the price is marked as approximate unless an ad-hoc tariff is valid. All other rules apply unchanged.
+
 ## Tables with decisions
 
 Where a source leaves something open, a table states how it is read, with the reasons.
@@ -54,6 +65,8 @@ Where a source leaves something open, a table states how it is read, with the re
 |---|---|
 | `UNLABELLED_PRICES` in `vat.py` | Whether prices without a label are gross or net. Without an entry they are unknown |
 | `EXCLUDED_SUB_SOURCES` in `vat.py` | Which data providers' prices are not used at all |
+| `VAT_READINGS` in `sources/netherlands.py` | Which Dutch operators' amounts are not read as OCPI defines them |
+| `APPROXIMATE_PRICES` in `prices.py` | Whose prices are published as approximate: Vattenfall InCharge (`NL*NUO`, price of its charging card) and E-Flux by Road (`NL*EFL`, probably with a roaming surcharge) |
 | `REGULAR_TARIFFS_IN_USE` in `prices.py` | At which operators the OCPI type `REGULAR` applies without a contract. At all others it is not used |
 | `MAX_EUR_PER_FEE` in `prices.py` | Above which amount a fee is taken for an error |
 | `_FURTHER_WORDS` in `tesla.py` | Which words can follow "Tesla" in the name of an operator that is Tesla. Unrelated companies have this name as well |

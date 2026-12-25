@@ -144,6 +144,14 @@ class CheckDatasetTest(unittest.TestCase):
                 self.change(ALL, lambda t: t["tariffs"][0]["prices"][0].update(price=price))
                 self.assertEqual(valid, not any("plausible" in e for e in self.check().errors))
 
+    def test_reason_for_an_approximate_price(self):
+        for value, is_valid in (("card", True), ("roaming", True), ("other", False), (True, False)):
+            with self.subTest(value):
+                self.setUp()
+                self.change(ALL, lambda t: t["tariffs"][0].update(approximate=value))
+                errors = self.check().errors
+                self.assertEqual(not is_valid, any("approximate" in error for error in errors), errors)
+
     def test_fee_range_and_unknown_currency(self):
         self.change(ALL, lambda t: t["tariffs"][0]["fees"][0].update(price=10_000_001))
         self.assert_errors("fee: 10.000001 EUR is outside")

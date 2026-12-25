@@ -13,7 +13,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .dataset import content_hash, tile_at
-from .model import FAST_FROM_KW, MINUTES_PER_DAY, ChargingPoint, ComponentKind, Current
+from .model import FAST_FROM_KW, MINUTES_PER_DAY, Approximate, ChargingPoint, ComponentKind, Current
 from .tesla import is_operated_by_tesla
 from .tiles import SCHEMA
 
@@ -180,7 +180,10 @@ _CLASS: _Fields = (
         "ids": lambda v: isinstance(v, list) and len(v) > 0 and all(isinstance(i, str) for i in v),
     },
 )
-_TARIFF: _Fields = ({"currency": _matches("[A-Z]{3}"), "prices": _is_list(1)}, {"fees": _is_list(1)})
+_TARIFF: _Fields = (
+    {"currency": _matches("[A-Z]{3}"), "prices": _is_list(1)},
+    {"fees": _is_list(1), "approximate": lambda v: isinstance(v, str) and v in tuple(Approximate)},
+)
 _WINDOW: dict[str, _Predicate] = {
     "days": _is_integer(1, 127),
     "start": _is_integer(0, MINUTES_PER_DAY - 1),

@@ -4,7 +4,7 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from ev_price_data import prices, vat
-from ev_price_data.model import ComponentKind, Fee, RawTariff, Tariff, TariffUse, Tax, Window
+from ev_price_data.model import Approximate, ComponentKind, Fee, RawTariff, Tariff, TariffUse, Tax, Window
 from ev_price_data.prices import price_of
 
 from .examples import NOW, UNITS_PER_EURO, component, point, tariff
@@ -236,6 +236,44 @@ class TariffChoiceTest(PriceTestCase):
             self.assert_price("0.59", regular, tariff("0.59", use=TariffUse.AD_HOC), party="DE*ABC")
             expired = tariff("0.59", use=TariffUse.AD_HOC, valid_until=NOW)
             self.assert_price(None, regular, expired, party="DE*ABC")
+
+    def marked(self, reason, *tariffs, **fields):
+        with patch.dict(prices.APPROXIMATE_PRICES, {("test", "DE*ABC"): prices.Marking(reason, "test")}):
+            return price_of(point(*tariffs, **{"party": "DE*ABC", **fields}), NOW, UNITS_PER_EURO)
+
+    def test_charging_card_price_of_a_listed_operator(self):
+        regular = tariff("0.49", use=TariffUse.REGULAR)
+        result = self.marked(Approximate.CARD, regular)
+        self.assertEqual(Approximate.CARD, result.approximate)
+        self.assertEqual([Decimal("0.49")], [p.price for p in result.prices])
+        self.assertIsNone(self.marked(Approximate.CARD, regular, party="DE*XYZ"))
+        self.assertIsNone(self.marked(Approximate.CARD, regular, source="other"))
+
+    def test_roaming_price_of_a_listed_operator(self):
+        result = self.marked(Approximate.ROAMING, tariff("0.49"))
+        self.assertEqual(Approximate.ROAMING, result.approximate)
+        # Only a price for a charging card makes `REGULAR` tariffs usable.
+        self.assertIsNone(self.marked(Approximate.ROAMING, tariff("0.49", use=TariffUse.REGULAR)))
+
+    def test_ad_hoc_tariff_is_not_approximate(self):
+        ad_hoc = tariff("0.59", use=TariffUse.AD_HOC)
+        for reason in Approximate:
+            with self.subTest(reason):
+                result = self.marked(reason, tariff("0.49", use=TariffUse.REGULAR), tariff("0.49"), ad_hoc)
+                self.assertIsNone(result.approximate)
+                self.assertEqual([Decimal("0.59")], [p.price for p in result.prices])
+
+    def test_price_after_an_expired_ad_hoc_tariff_is_approximate(self):
+        expired = tariff("0.59", use=TariffUse.AD_HOC, valid_until=NOW)
+        self.assertEqual(Approximate.ROAMING, self.marked(Approximate.ROAMING, expired, tariff("0.49")).approximate)
+
+    def test_other_rules_apply_to_approximate_prices(self):
+        for unusable in (tariff("9.99"), tariff("0.49", unsupported=frozenset({"deposit"}))):
+            self.assertIsNone(self.marked(Approximate.ROAMING, unusable))
+
+    def test_price_of_an_operator_that_is_not_listed_is_not_marked(self):
+        result = price_of(point(tariff("0.49"), party="DE*ABC"), NOW, UNITS_PER_EURO)
+        self.assertIsNone(result.approximate)
 
     def test_unsupported_terms(self):
         unsupported = frozenset({"deposit"})
