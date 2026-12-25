@@ -20,6 +20,7 @@ class TeslaTest(unittest.TestCase):
             "Tesla Poland sp. z o.o.",
             "Tesla Supercharger",
             "Tesla - Destination Charging",
+            "Tesla Partner",
         ):
             with self.subTest(name):
                 self.assertTrue(is_operated_by_tesla(point(operator=name)))

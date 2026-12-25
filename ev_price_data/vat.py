@@ -68,6 +68,7 @@ STANDARD_RATES: dict[str, Decimal] = {
     "DE": Decimal(19),
     "FR": Decimal(20),
     "IT": Decimal(22),
+    "LI": Decimal("8.1"),
     "NL": Decimal(21),
 }
 """Percent by country. Territories with a country code and rate of their own, such as Réunion (RE),

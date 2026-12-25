@@ -6,7 +6,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A price that is known only for another way of paying is published as approximate, with the reason, for the listed operators only.
 - Tesla sites are not included.
 
-**Status**: the site model, the price rules, the writer of the files, the safeguards and the adapters for France and the Netherlands exist. Further adapters, the complete run and the publication are still missing.
+**Status**: the site model, the price rules, the writer of the files, the safeguards and the adapters for France, the Netherlands, Switzerland and Italy (locations only) exist. Further adapters, the complete run and the publication are still missing.
 
 ## Layout
 
@@ -66,8 +66,9 @@ Where a source leaves something open, a table states how it is read, with the re
 | `UNLABELLED_PRICES` in `vat.py` | Whether prices without a label are gross or net. Without an entry they are unknown |
 | `EXCLUDED_SUB_SOURCES` in `vat.py` | Which data providers' prices are not used at all |
 | `VAT_READINGS` in `sources/netherlands.py` | Which Dutch operators' amounts are not read as OCPI defines them |
+| `VAT_READINGS` in `sources/switzerland.py` | Which Swiss operators' amounts are not read as `tax_included` says |
 | `APPROXIMATE_PRICES` in `prices.py` | Whose prices are published as approximate: Vattenfall InCharge (`NL*NUO`, price of its charging card) and E-Flux by Road (`NL*EFL`, probably with a roaming surcharge) |
-| `REGULAR_TARIFFS_IN_USE` in `prices.py` | At which operators the OCPI type `REGULAR` applies without a contract. At all others it is not used |
+| `REGULAR_TARIFFS_IN_USE` in `prices.py` | At which operators the OCPI type `REGULAR` applies without a contract: Fastned in Switzerland (`CH*FAS`). At all others it is not used |
 | `MAX_EUR_PER_FEE` in `prices.py` | Above which amount a fee is taken for an error |
 | `_FURTHER_WORDS` in `tesla.py` | Which words can follow "Tesla" in the name of an operator that is Tesla. Unrelated companies have this name as well |
 | `_REPEATS_WITHOUT_CHANGE` in `sources/france.py` | Which operators publish old tariffs again although newer fees apply |

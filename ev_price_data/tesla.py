@@ -13,7 +13,7 @@ _PARTY = re.compile(r"([A-Z]{2})?TSL")
 # Many unrelated companies have the same first name, for example Czech and Slovak ones founded as "Tesla".
 _FURTHER_WORDS = frozenset(
     # Business
-    "motors charging charger chargers supercharger superchargers supercharging destination network"
+    "motors charging charger chargers supercharger superchargers supercharging destination network partner"
     # Legal forms
     " inc incorporated llc ltd limited international gmbh ag se bv nv b v n sarl sàrl sas srl s r l bvba sl slu"
     " ab as aps oy sp z o oo kft doo"

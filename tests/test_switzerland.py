@@ -223,6 +223,14 @@ class SwitzerlandTest(unittest.TestCase):
     def test_regular_tariff_alone_gives_no_price(self) -> None:
         self.assertIsNone(self.price(self.point(tariff(type="REGULAR"))))
 
+    def test_fastned_regular_tariff_and_liechtenstein_vat(self) -> None:
+        fastned = tariff(element(energy(0.6938)), party_id="FAS", type="REGULAR", tax_included="NO")
+        price = self.price(
+            self.point(fastned, party_id="FAS", coordinates={"latitude": "47.1410", "longitude": "9.5215"})
+        )
+        assert price is not None
+        self.assertEqual((price.currency, price.prices[0].price), ("CHF", Decimal("0.7500")))
+
     def test_unreadable_tariff_makes_the_price_unknown(self) -> None:
         point = self.point(tariff(start_date_time="soon"))
         self.assertIsNone(self.price(point))

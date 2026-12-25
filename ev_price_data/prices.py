@@ -42,7 +42,12 @@ MAX_EUR_PER_FEE = {
     ComponentKind.IDLE: Decimal(2),
 }
 
-REGULAR_TARIFFS_IN_USE: dict[tuple[str, str], str] = {}
+REGULAR_TARIFFS_IN_USE: dict[tuple[str, str], str] = {
+    ("sfoe", "CH*FAS"): (
+        "The tariff is of the type REGULAR; with 8.1% VAT added, 0.6938 CHF equals Fastned's published price of"
+        " 0.75 CHF."
+    ),
+}
 """Operators whose tariffs of the type `REGULAR` apply without a contract, by source and party, with the reason.
 Such a tariff is used only at points that have no tariff marked as ad hoc."""
 
