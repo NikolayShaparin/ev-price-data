@@ -165,7 +165,8 @@ DIFFERS_FROM_CONFIRMED = "differs from the one confirmed"
 # If the source is lower by no more than the tolerance, the price here is published.
 #
 # Left out although the amounts were found: Vattenfall DC, where 0.39 is an offer until 2026-12-31 at some
-# sites only, and ORLEN, whose minimum of 3.45 EUR per session is missing in the source.
+# sites only, ORLEN, whose minimum of 3.45 EUR per session is missing in the source, and IONITY, whose page
+# mentions a fee for blocking from 0.10 EUR/min after 60 minutes that is missing in the source too.
 _CONFIRMED_PRICES = (
     _Confirmed("Allego", _CHECKED, Current.AC, (Decimal("0.60"),)),
     _Confirmed("Allego", _CHECKED, Current.DC, (Decimal("0.66"),), below_kw=51),
@@ -173,8 +174,6 @@ _CONFIRMED_PRICES = (
     _Confirmed("E-Werk Mittelbaden", _CHECKED, Current.AC, (Decimal("0.476"),)),
     _Confirmed("E-Werk Mittelbaden", _CHECKED, Current.DC, (Decimal("0.65"),)),
     _Confirmed("Fastned", _CHECKED, None, (Decimal("0.69"),)),
-    # The price depends on the site. A fee for blocking may apply that the source does not state.
-    _Confirmed("IONITY", _CHECKED, Current.DC, (Decimal("0.72"), Decimal("0.76"))),
     # Announced to fall on 2027-01-01. The new prices are not confirmed yet.
     _Confirmed("Kaufland", _CHECKED, Current.AC, (Decimal("0.48"),), until=date(2027, 1, 1)),
     _Confirmed("Kaufland", _CHECKED, Current.DC, (Decimal("0.55"),), below_kw=150, until=date(2027, 1, 1)),
