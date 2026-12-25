@@ -26,6 +26,7 @@ class DownloadTest(unittest.TestCase):
         self.answers: list[Answer] = []
         self.agents: list[str | None] = []
         self.pauses: list[float] = []
+        self.bodies: list[bytes] = []
         test = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -37,6 +38,10 @@ class DownloadTest(unittest.TestCase):
                     self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_POST(self):
+                test.bodies.append(self.rfile.read(int(self.headers["Content-Length"])))
+                self.do_GET()
 
             def log_message(self, *_):
                 pass
@@ -50,9 +55,9 @@ class DownloadTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.target = Path(directory.name, "file.csv")
 
-    def download(self, *answers: Answer) -> None:
+    def download(self, *answers: Answer, **options) -> None:
         self.answers[:] = answers
-        download(self.url, self.target, sleep=self.pauses.append)
+        download(self.url, self.target, sleep=self.pauses.append, **options)
 
     def test_file_and_user_agent(self):
         self.download(COMPLETE)
@@ -95,6 +100,19 @@ class DownloadTest(unittest.TestCase):
         with self.assertRaises(DownloadError) as raised:
             self.download(*[(503, {}, b"")] * ATTEMPTS)
         self.assertEqual(503, raised.exception.status)
+
+    def test_form_and_own_user_agent_are_sent_again(self):
+        self.download((503, {}, b""), COMPLETE, data=b"data=query", user_agent="own/1.0")
+        self.assertEqual([b"data=query"] * 2, self.bodies)
+        self.assertEqual(["own/1.0"] * 2, self.agents)
+        self.download(COMPLETE)
+        self.assertEqual(USER_AGENT, self.agents[-1])
+
+    def test_fewer_attempts(self):
+        with self.assertRaises(DownloadError) as raised:
+            self.download((503, {}, b""), (503, {}, b""), COMPLETE, attempts=2)
+        self.assertEqual(503, raised.exception.status)
+        self.assertEqual([5], self.pauses)
 
     def test_timeout_outlasts_the_time_limit_of_the_overpass_query(self):
         [limit] = re.findall(r"\[timeout:(\d+)\]", italy.QUERY)

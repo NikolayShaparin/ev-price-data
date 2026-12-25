@@ -19,9 +19,13 @@ from ..model import ChargingPoint, Current
 from ..tesla import is_operated_by_tesla
 
 SOURCE = "osm"
-# Its operator allows the use in any project without a limit. The instance overpass-api.de is meant
-# for work on OpenStreetMap only, and others require contact details.
-SERVER_URL = "https://maps.vk.com/osm/tools/overpass/api/interpreter"
+# Run by the non-profit Private.coffee in Austria, free to use for any project. It asks for a User-Agent
+# with the name of the project and a way to contact it, and prefers POST. No other server stands in
+# for it: if it fails, the history of this source is used.
+SERVER_URL = "https://overpass.private.coffee/api/interpreter"
+USER_AGENT = "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)"
+# The query is expensive for the server, so a failure is repeated only once.
+_ATTEMPTS = 2
 _COUNTRIES = ("SM", "VA", "IT")
 # The answer does not say to which area an element belongs, so each area is followed by a count,
 # which separates the parts. It also shows that a part is complete.
@@ -68,7 +72,8 @@ class _Skip(Exception):
 def download_file(directory: Path) -> Path:
     """Sends the query and returns the path of the answer. It is checked only when it is read."""
     target = directory / "charging_stations.json"
-    download(f"{SERVER_URL}?{urlencode({'data': QUERY})}", target)
+    form = urlencode({"data": QUERY}).encode("ascii")
+    download(SERVER_URL, target, data=form, user_agent=USER_AGENT, attempts=_ATTEMPTS)
     return target
 
 

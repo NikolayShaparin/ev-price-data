@@ -28,19 +28,28 @@ class DownloadError(Exception):
         """The status of the server's last answer, None if there was none."""
 
 
-def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sleep) -> Message:
+def download(
+    url: str,
+    target: Path,
+    *,
+    data: bytes | None = None,
+    user_agent: str = USER_AGENT,
+    attempts: int = ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Message:
     """Writes the content of `url` to `target`, which is replaced only by a complete file.
 
-    Returns the headers of the response.
+    Returns the headers of the response. With `data`, a form in URL encoding, the request is a POST.
 
-    The request is repeated after 429, server errors and broken connections. If the server asks for
+    The request is repeated after 429, server errors and broken connections, up to
+    `attempts` requests in total. If the server asks for
     a pause longer than `LONGEST_PAUSE_SECONDS`, it is not asked again.
     """
     part = target.with_name(target.name + ".part")
     try:
-        for attempt in range(1, ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
             try:
-                headers = _fetch(url, part)
+                headers = _fetch(Request(url, data, {"User-Agent": user_agent}), part)
             # An HTTPError is an OSError as well, so it has to come first.
             except HTTPError as error:
                 error.close()
@@ -55,7 +64,7 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
                 return headers
             if pause is None:
                 pause = 5 * 2 ** (attempt - 1)
-            if attempt == ATTEMPTS or pause > LONGEST_PAUSE_SECONDS:
+            if attempt == attempts or pause > LONGEST_PAUSE_SECONDS:
                 status = problem.code if isinstance(problem, HTTPError) else None
                 raise DownloadError(f"{url}: {problem} (attempt {attempt})", status) from problem
             sleep(pause)
@@ -63,8 +72,7 @@ def download(url: str, target: Path, *, sleep: Callable[[float], None] = time.sl
         part.unlink(missing_ok=True)
 
 
-def _fetch(url: str, target: Path) -> Message:
-    request = Request(url, headers={"User-Agent": USER_AGENT})
+def _fetch(request: Request, target: Path) -> Message:
     with urlopen(request, timeout=TIMEOUT_SECONDS) as response, target.open("wb") as file:
         size = 0
         while chunk := response.read(_CHUNK):

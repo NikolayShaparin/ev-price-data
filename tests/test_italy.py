@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest import mock
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs
 
 from ev_price_data.model import ChargingPoint, Current
 from ev_price_data.sources import italy
@@ -98,6 +98,7 @@ class ItalyTest(unittest.TestCase):
             "count does not match": complete | {"elements": complete["elements"][:2] + complete["elements"][3:]},
             "last count missing": complete | {"elements": complete["elements"][:-1]},
             "nothing in Italy": answer(),
+            "no elements at all": complete | {"elements": []},
         }
         for name, content in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
@@ -220,9 +221,13 @@ class ItalyTest(unittest.TestCase):
     def test_download(self) -> None:
         with mock.patch.object(italy, "download") as download:
             target = italy.download_file(Path("raw"))
-        [(url, path)] = [call.args for call in download.call_args_list]
-        self.assertEqual(target, path)
-        self.assertEqual([italy.QUERY], parse_qs(urlsplit(url).query)["data"])
+        [call] = download.call_args_list
+        self.assertEqual(("https://overpass.private.coffee/api/interpreter", target), call.args)
+        self.assertEqual([italy.QUERY], parse_qs(call.kwargs["data"].decode("ascii"))["data"])
+        self.assertEqual(
+            "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)", call.kwargs["user_agent"]
+        )
+        self.assertEqual(2, call.kwargs["attempts"])
 
 
 if __name__ == "__main__":

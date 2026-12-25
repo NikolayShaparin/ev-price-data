@@ -63,7 +63,7 @@ Each run reads `index.json` and the histories of the run before from the publish
 - The Swiss dataset in `sfoe/` never ends the run for the other one. If it cannot be built or fails its checks, it is left out and its history kept. Only if its published state cannot be downloaded and there is also no new Swiss result does the run end, as going on would lose that state.
 - If today's exchange rates cannot be loaded, those published by an earlier run are used, if they are at most 30 days old. They only decide whether a price is plausible.
 
-Every source that is missing, reused or expired is shown as a warning of the workflow run. The download for Germany gives up after 4 hours, or if the server asks for a pause of more than an hour, and its history is then used.
+Every source that is missing, reused or expired is shown as a warning of the workflow run. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany gives up after 4 hours, or if the server asks for a pause of more than an hour, and its history is then used.
 
 ## Price rules
 
