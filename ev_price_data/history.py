@@ -77,6 +77,7 @@ class Reason(StrEnum):
     NEW = "new result"
     FIRST = "first result"
     LASTING_DROP = "lower result accepted, it has been stable"
+    DROP_ACCEPTED = "lower result accepted manually"
     FAILED = "source failed"
     EMPTY = "new result is empty"
     DROPPED = "new result is more than 30% lower"
@@ -97,8 +98,12 @@ class Choice:
     """By how many sites an accepted lower result is below the one before it."""
 
 
-def choose(new: Result | None, history: History | None, now: datetime) -> Choice:
-    """Which result of one source to use. `new` is None if the source failed, `history` if there is none."""
+def choose(new: Result | None, history: History | None, now: datetime, *, accept_drop: bool = False) -> Choice:
+    """Which result of one source to use. `new` is None if the source failed, `history` if there is none.
+
+    With `accept_drop=True`, a non-empty new result is accepted even when more than 30% lower than the
+    previous good result (for example after an intentional change to the price rules).
+    """
     empty = new is not None and (not new.points or not new.counts.sites)
     if history is None:
         if new is None or empty:
@@ -114,6 +119,9 @@ def choose(new: Result | None, history: History | None, now: datetime) -> Choice
         reason, drop = Reason.EMPTY, None
     elif not _is_dropped(new.counts, good.counts):
         return Choice(new.points, new.data_time, Reason.NEW, History(new))
+    elif accept_drop:
+        lost = max(good.counts.sites - new.counts.sites, 0)
+        return Choice(new.points, new.data_time, Reason.DROP_ACCEPTED, History(new), sites_lost=lost)
     else:
         reason = Reason.DROPPED
         if drop is not None and _is_similar(new.counts, drop.counts):

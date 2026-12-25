@@ -1,0 +1,79 @@
+name: Daily ad-hoc dataset
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      accept_drop:
+        description: "Comma-separated source names (or 'all') to accept a >30% drop after rule changes"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: daily-dataset
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run unit tests
+        run: python -B -m unittest
+
+      - name: Build and validate dataset
+        env:
+          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+          ACCEPT_DROP: ${{ inputs.accept_drop }}
+        run: |
+          args=(--output public --previous-url "$PAGES_URL")
+          if [ -n "$ACCEPT_DROP" ]; then
+            args+=(--accept-drop "$ACCEPT_DROP")
+          fi
+          python -B -m ev_price_data.run "${args[@]}"
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+
+      # GitHub disables scheduled workflows in public repos after 60 days without activity.
+      - name: Monthly status commit
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          today="$(date -u +%Y-%m-%d)"
+          day="$(date -u +%d)"
+          if [ "$day" != "01" ] && [ -f status/last-run.txt ]; then
+            exit 0
+          fi
+          mkdir -p status
+          printf '%s\n' "$today" > status/last-run.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add status/last-run.txt
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "Update monthly status ($today)"
+          git push
