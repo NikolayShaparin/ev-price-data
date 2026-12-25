@@ -313,6 +313,19 @@ class TariffTest(FranceTest):
                 )
         self.assertIsNone(self.tariff(element(energy(step_size=1000))).components[0].step_seconds)
 
+    def test_amounts_without_label_of_operators_known_to_state_net_amounts(self):
+        unlabelled = tariff_row(element({"type": "ENERGY", "price": 0.5}))
+        for party, expected in (("DRV", [Decimal("0.6")]), ("ZUN", [Decimal("0.6")]), ("PD1", None), ("ABC", None)):
+            with self.subTest(party):
+                point_id = f"FR{party}E1"
+                row = unlabelled | {"id_pdc_itinerance": json.dumps([point_id])}
+                result = price_of(self.point(row, id_pdc_itinerance=point_id), NOW, {})
+                self.assertEqual(expected, None if result is None else [p.price for p in result.prices])
+
+    def test_energy_price_limited_to_a_day_is_unlimited(self):
+        self.assertIsNotNone(self.price(tariff_row(element(energy(), max_duration=86400))))
+        self.assertIsNone(self.price(tariff_row(element(energy(), max_duration=86399))))
+
     def test_large_blocks_of_energy_make_the_price_unknown(self):
         self.assertIsNotNone(self.price(tariff_row(element(energy(step_size=1000)))))
         self.assertIsNone(self.price(tariff_row(element(energy(step_size=1001)))))

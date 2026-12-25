@@ -6,20 +6,19 @@ points. The tariff itself is a JSON object that follows OCPI 2.2 or 2.3.
 
 import csv
 import json
-import math
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
+from .. import ocpi
 from ..download import download
 from ..model import (
-    EVERY_DAY,
     ChargingPoint,
     ComponentKind,
     Conditions,
@@ -68,31 +67,12 @@ _AREAS = (
     _Area("PF", "Pacific/Tahiti", -28.0, -14.0, -155.0, -135.4),
 )
 
-_KINDS = {
-    "ENERGY": ComponentKind.ENERGY,
-    "FLAT": ComponentKind.START,
-    "TIME": ComponentKind.CHARGING,
-    "PARKING_TIME": ComponentKind.IDLE,
-}
-_PER_HOUR = (ComponentKind.CHARGING, ComponentKind.IDLE)
-_USES = {
-    "AD_HOC_PAYMENT": TariffUse.AD_HOC,
-    "REGULAR": TariffUse.REGULAR,
-}
-# Rounding the energy up to the next kWh costs less than one kWh more and is ignored.
-_MAX_ENERGY_STEP_WH = 1000
-
 _REPEATS_WITHOUT_CHANGE = {
     "ELC": "On 2026-12-22 it published tariffs with an occupancy fee of 0.40 EUR per minute again, although those"
     " with 0.50 EUR were newer. Its website states 0.50 EUR.",
 }
 """Operators, by the party of the tariff, for which it is proven that publishing a tariff again without a change
 does not put its fees in force again. The proof does not extend to prices per kWh."""
-
-_WEEKDAYS = {
-    name: day for day, name in enumerate(("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"))
-}
-
 
 class _Skip(Exception):
     """The point cannot be used, for the reason given."""
@@ -389,7 +369,7 @@ def _version(row: Mapping[str, str], problems: Counter[str]) -> _Version:
             currency=str(raw.get("currency") or ""),
             components=(*(c for element in raw["elements"] for c in _components(element)), *_minimum(raw)),
             tax=_tax(raw),
-            use=_use(raw.get("type")),
+            use=ocpi.tariff_use(raw.get("type")),
             valid_from=start,
             valid_until=end,
             unsupported=_unsupported(raw),
@@ -407,17 +387,8 @@ def _version(row: Mapping[str, str], problems: Counter[str]) -> _Version:
 
 
 def _moment(text: Any) -> datetime | None:
-    try:
-        moment = datetime.fromisoformat(text)
-    except (TypeError, ValueError):
-        return None
-    return moment if moment.tzinfo is not None else None
-
-
-def _use(tariff_type: str | None) -> TariffUse:
-    if not tariff_type:
-        return TariffUse.UNSTATED
-    return _USES.get(tariff_type, TariffUse.OTHER)
+    """A time without time zone is unreadable."""
+    return ocpi.moment(text, naive_is_utc=False)
 
 
 def _tax(raw: Mapping[str, Any]) -> Tax:
@@ -434,10 +405,10 @@ def _tax(raw: Mapping[str, Any]) -> Tax:
 
 
 def _components(element: Mapping[str, Any]) -> list[PriceComponent]:
-    restrictions = {name: value for name, value in (element.get("restrictions") or {}).items() if value is not None}
-    if "reservation" in restrictions:
+    restrictions = ocpi.restrictions_of(element)
+    if ocpi.is_reservation(restrictions):
         return []
-    conditions = _conditions(restrictions)
+    conditions = ocpi.conditions(restrictions)
     return [_component(c, conditions) for c in element["price_components"]]
 
 
@@ -447,87 +418,21 @@ def _minimum(raw: Mapping[str, Any]) -> list[PriceComponent]:
     if stated is None:
         return []
     if not isinstance(stated, Mapping):
-        return [PriceComponent(ComponentKind.MINIMUM, _number(stated))]
-    net, gross = _number(stated.get("excl_vat")), _number(stated.get("incl_vat"))
-    if gross is not None and (gross == 0 or net is None or gross > net):
-        return [PriceComponent(ComponentKind.MINIMUM, gross, tax=Tax.GROSS)]
+        return [PriceComponent(ComponentKind.MINIMUM, ocpi.number(stated))]
     # Without VAT in the higher amount, that amount is no price including VAT.
-    return [PriceComponent(ComponentKind.MINIMUM, net, tax=Tax.NET)]
+    return [ocpi.minimum_price(stated, gross_must_exceed_net=True)]
 
 
 def _unsupported(raw: Mapping[str, Any]) -> frozenset[str]:
     steps = [c.get("step_size") for e in raw["elements"] for c in e["price_components"] if c["type"] == "ENERGY"]
-    has_large_step = any(step is not None and not step <= _MAX_ENERGY_STEP_WH for step in steps)
+    has_large_step = any(ocpi.is_large_energy_step(step) for step in steps)
     return frozenset({"step_size of ENERGY"}) if has_large_step else frozenset()
 
 
 def _component(raw: Mapping[str, Any], conditions: Conditions) -> PriceComponent:
-    kind = _KINDS.get(raw["type"])
+    kind = ocpi.KINDS.get(raw["type"])
     if kind is None:
         # A price of an unknown kind is a condition as well: without it, the total would be too low.
         kind = ComponentKind.MINUTE
         conditions = replace(conditions, other=conditions.other | {str(raw["type"])})
-    price = _number(raw.get("price"))
-    if price is not None and kind in _PER_HOUR:
-        price /= 60
-    step = raw.get("step_size") if kind in _PER_HOUR else None
-    return PriceComponent(
-        kind, price, _number(raw.get("vat")), conditions, step_seconds=None if step is None else int(step)
-    )
-
-
-def _number(value: Any) -> Decimal | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    return number if number.is_finite() else None
-
-
-def _conditions(restrictions: Mapping[str, Any]) -> Conditions:
-    """Every restriction that is unknown, unreadable or has no field of its own ends up in `other`."""
-    known: dict[str, Any] = {}
-    other: set[str] = set()
-    for name, value in restrictions.items():
-        try:
-            field, read = _READERS[name]
-            known[field] = read(value)
-        except (KeyError, TypeError, ValueError):
-            other.add(name)
-    return Conditions(**known, other=frozenset(other))
-
-
-def _days(names: list[str]) -> frozenset[int]:
-    if not isinstance(names, list):
-        raise TypeError
-    # An empty list restricts nothing.
-    return frozenset(_WEEKDAYS[name] for name in names) or EVERY_DAY
-
-
-def _whole_minutes(seconds: int | Decimal) -> int:
-    """Rounded down, so that a fee is never announced later than it starts, and consecutive steps still meet."""
-    if isinstance(seconds, bool) or not math.isfinite(seconds) or seconds < 0:
-        raise ValueError
-    return int(seconds // 60)
-
-
-def _kilowatts(value: Any) -> Decimal:
-    number = _number(value)
-    if number is None:
-        raise ValueError
-    return number
-
-
-_READERS: dict[str, tuple[str, Callable[[Any], Any]]] = {
-    "day_of_week": ("days", _days),
-    "start_time": ("start", time.fromisoformat),
-    "end_time": ("end", time.fromisoformat),
-    "start_date": ("valid_from", date.fromisoformat),
-    "end_date": ("valid_until", date.fromisoformat),
-    "min_duration": ("from_minute", _whole_minutes),
-    "max_duration": ("until_minute", _whole_minutes),
-    "min_power": ("min_power", _kilowatts),
-    "max_power": ("max_power", _kilowatts),
-}
+    return ocpi.component(kind, raw, conditions, read_step=ocpi.step_as_stated)

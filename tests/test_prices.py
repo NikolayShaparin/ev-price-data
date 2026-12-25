@@ -502,6 +502,43 @@ class FeeTest(PriceTestCase):
         fees = self.fees(tariff("0.49", component("0.00", MINUTE, until_minute=240), component("0.10", MINUTE)))
         self.assertEqual((Fee(MINUTE, Decimal("0.10"), 240),), fees)
 
+    def test_fee_listed_after_a_fee_of_zero_without_an_end(self):
+        fees = self.fees(tariff("0.49", component("0.00", IDLE), component("0.10", IDLE, from_minute=300)))
+        self.assertEqual((Fee(IDLE, Decimal("0.10"), 300),), fees)
+
+    def test_fee_listed_after_a_fee_of_zero_in_the_daytime(self):
+        day = {"start": time(7), "end": time(23)}
+        fees = self.fees(
+            tariff(
+                "0.49",
+                component("0.00", IDLE),
+                component("0.10", IDLE, from_minute=300, **day),
+                component("0.00", IDLE, from_minute=1740, **day),
+            )
+        )
+        self.assertEqual((Fee(IDLE, Decimal("0.10"), 300, Window(start=420, end=1380)),), fees)
+
+    def test_later_fee_of_zero_stays_without_effect(self):
+        fees = self.fees(
+            tariff(
+                "0.49",
+                component("0.00", IDLE),
+                component("0.10", IDLE, from_minute=45),
+                component("0.00", IDLE, from_minute=345),
+            )
+        )
+        self.assertEqual((Fee(IDLE, Decimal("0.10"), 45),), fees)
+
+    def test_fee_of_zero_that_cannot_be_read_as_a_placeholder(self):
+        later = component("0.10", IDLE, from_minute=60)
+        for name, fees in {
+            "fee from the start as well": (component("0.00", IDLE), component("0.20", IDLE), later),
+            "zero from a later minute": (component("0.00", IDLE, from_minute=30), later),
+            "zero at other times": (component("0.00", IDLE, start=time(8), end=time(9)), component("0.20", IDLE), later),
+        }.items():
+            with self.subTest(name):
+                self.assert_price(None, tariff("0.49", *fees))
+
     def test_fee_that_rises_and_ends(self):
         fees = self.fees(
             tariff(

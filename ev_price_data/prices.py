@@ -415,6 +415,7 @@ def _steps(components: Sequence[_Component]) -> list[tuple[int, Decimal, int]]:
     """
     if all(c.price == 0 for c in components):
         return []
+    components = _without_placeholders(components)
     steps: list[tuple[int, Decimal, int]] = []
     current = (Decimal(0), 1)
     for after in _changes_during_session(components):
@@ -424,6 +425,46 @@ def _steps(components: Sequence[_Component]) -> list[tuple[int, Decimal, int]]:
             steps.append((after, *fee))
             current = fee
     return steps
+
+
+def _without_placeholders(components: Sequence[_Component]) -> Sequence[_Component]:
+    """Ends a fee of 0 without an end where a fee of the same kind starts that is listed after it.
+
+    Some operators list 0 from the start of the session and then the fee from a later minute. By the
+    first match of OCPI that fee would never apply, but it is meant. A 0 listed after that fee, from a
+    still later minute, stays without effect, as by the first match.
+    """
+    if any(c.from_minute == 0 and c.price != 0 for c in components):
+        return components
+    result = list(components)
+    for index, zero in enumerate(components):
+        if zero.price != 0 or zero.from_minute > 0 or zero.until_minute is not None or zero.is_uncertain:
+            continue
+        fees = [c for c in components[index + 1 :] if c.price and not c.is_uncertain and _is_at_times_of(c, zero)]
+        if not fees:
+            continue
+        result[index] = replace(zero, until_minute=min(c.from_minute for c in fees))
+        for fee in fees:
+            after_fee = components[components.index(fee) + 1 :]
+            for later in after_fee:
+                if (
+                    fee.until_minute is None
+                    and later.price == 0
+                    and later.from_minute > fee.from_minute
+                    and _is_at_times_of(later, fee)
+                    and later in result
+                ):
+                    result.remove(later)
+    return result
+
+
+def _is_at_times_of(component: _Component, other: _Component) -> bool:
+    """Whether the days, times of day and dates of `component` are all among those of `other`."""
+    return (
+        component.days <= other.days
+        and component.minutes_of_day() <= other.minutes_of_day()
+        and _is_span_within(component.valid_from, component.valid_until, other.valid_from, other.valid_until)
+    )
 
 
 def _changes_during_session(components: Iterable[_Component]) -> list[int]:

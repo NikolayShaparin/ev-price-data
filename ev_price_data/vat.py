@@ -21,13 +21,35 @@ class Reading(NamedTuple):
 
 type SourceOrOperator = tuple[str, str | None] | tuple[str, str | None, str]
 
-UNLABELLED_PRICES: dict[SourceOrOperator, Reading] = {}
+UNLABELLED_PRICES: dict[SourceOrOperator, Reading] = {
+    ("ndw", None, "NL*QWC"): Reading(
+        Tax.NET,
+        "A rate of 0% is stated. With 21% added, 4,698 of 4,715 stations equal the operator's own price list"
+        " (https://qwello.nl/tarieven).",
+    ),
+    ("ndw", None, "NL*SGM"): Reading(
+        Tax.NET,
+        "Some tariffs state no rate. With 21% added, their fees equal those reported for two sites by ANWB.",
+    ),
+    ("qualicharge", None, "FR*DRV"): Reading(
+        Tax.NET,
+        "With 20% added, the amounts equal the operator's prices for paying without its app"
+        " (https://driveco.com/conducteurs/).",
+    ),
+    ("qualicharge", None, "FR*ZUN"): Reading(
+        Tax.NET,
+        "With 20% added, the amount for fast charging equals the operator's price as reported by a comparison"
+        " (https://lesvoitures.fr/prix-recharge-voiture-electrique/).",
+    ),
+}
 """How to read prices without a label, by source and sub-source, and optionally operator.
 
 The IDs must be exactly those of the source, for example `datex2_chargecloud`; the sub-source is None
 only for sources without sub-sources. The operator is its code (`DE*ABC`) or its name. An entry with
 operator goes before the one of the sub-source, and one with the code before one with the name.
-Without an entry the prices are unknown, as with `UNSTATED`."""
+Without an entry the prices are unknown, as with `UNSTATED`.
+Operators of the Netherlands whose prices stay unknown on purpose are listed with the reason in
+`sources.netherlands.VAT_READINGS`."""
 
 EXCLUDED_SUB_SOURCES: dict[tuple[str, str], str] = {
     ("ocpdb", "datex2_e_clearing_net"): "Deviation from published prices not yet explained.",
