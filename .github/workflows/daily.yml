@@ -41,10 +41,13 @@ jobs:
         run: python -B -m unittest
 
       - name: Build and validate dataset
+        id: build
         env:
-          PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
           ACCEPT_DROP: ${{ inputs.accept_drop }}
         run: |
+          # The name of the host is in lower case, the path is not changed.
+          owner="${GITHUB_REPOSITORY%%/*}"
+          PAGES_URL="https://${owner,,}.github.io/${GITHUB_REPOSITORY#*/}"
           args=(--output public --previous-url "$PAGES_URL")
           if [ -n "$ACCEPT_DROP" ]; then
             args+=(--accept-drop "$ACCEPT_DROP")
@@ -97,3 +100,12 @@ jobs:
         if: ${{ !cancelled() && steps.status.outcome == 'failure' }}
         run: |
           echo "::warning::The monthly status commit failed. This does not affect the publication; the next run tries again."
+
+      # Last, so that everything else is published first.
+      - name: Fail if a source is missing
+        if: ${{ steps.build.outputs.missing_sources != '' }}
+        env:
+          MISSING: ${{ steps.build.outputs.missing_sources }}
+        run: |
+          echo "::error::Published without these sources: $MISSING"
+          exit 1

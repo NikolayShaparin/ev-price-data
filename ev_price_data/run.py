@@ -7,18 +7,20 @@ validated before publication.
 
 The published state of the previous run is what keeps a failing source in the dataset. If it cannot
 be read for another reason than that it does not exist, the run fails and the published version stays.
-The Swiss dataset is separate: if it cannot be built or does not pass its checks, only it is left out.
+It is read before the sources, so that such a run ends early. The Swiss dataset is separate: if it
+cannot be built or does not pass its checks, only it is left out.
 """
 
 import argparse
 import json
+import os
 import shutil
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -55,6 +57,10 @@ _MAX_DROP = 30
 
 class PreviousStateError(Exception):
     """The published state cannot be read, and going on could lose a part of it."""
+
+
+class _OptionalStateError(Exception):
+    """The same for the separate dataset, which is left out then."""
 
 
 @dataclass(frozen=True)
@@ -192,6 +198,10 @@ class SourceAdapter:
     """Entries without a price from register sources are dropped within 100 m of a priced charger of the same speed."""
     sub_sources: frozenset[str] | None = None
     """Those that may be published, None if the source has no parts."""
+    current_rules: Callable[[Iterable[ChargingPoint], Counter[str]], Iterable[ChargingPoint]] | None = None
+    """Applies the source's own rules, as they are today, to points of an earlier run. Must be idempotent."""
+    warn_about: str | None = None
+    """Problems that contain this text are shown as a warning."""
 
 
 def _fetch_france(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -228,7 +238,13 @@ def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -
 MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     SourceAdapter("qualicharge", _fetch_france),
     SourceAdapter("ndw", _fetch_netherlands),
-    SourceAdapter("ocpdb", _fetch_germany, sub_sources=frozenset(germany.ENABLED_SUB_SOURCES)),
+    SourceAdapter(
+        "ocpdb",
+        _fetch_germany,
+        sub_sources=frozenset(germany.ENABLED_SUB_SOURCES),
+        current_rules=germany.with_current_rules,
+        warn_about=germany.DIFFERS_FROM_CONFIRMED,
+    ),
     SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
     SourceAdapter("osm", _fetch_italy, is_register=True),
 )
@@ -243,17 +259,34 @@ class RunSummary:
     sfoe_accepted_loss: int
     source_reasons: dict[str, str]
     source_warnings: list[str]
-    """About sources that are missing, reused or expired, and about old exchange rates."""
+    """About sources that are missing, reused or expired, prices to check again, and old exchange rates."""
+    missing_sources: list[str] = field(default_factory=list)
+    """Sources of the main dataset of which nothing is published."""
+
+
+@dataclass
+class _PreviousState:
+    """What the previous run published of one dataset."""
+
+    index: Mapping[str, Any] | None = None
+    index_error: PreviousStateError | None = None
+    histories: dict[str, History] = field(default_factory=dict)
+    """By source, as the rules of today leave them."""
+    unusable: dict[str, str] = field(default_factory=dict)
+    """By source, what is wrong with a history that exists."""
+    errors: dict[str, PreviousStateError] = field(default_factory=dict)
+    """By source, why its history cannot be downloaded."""
 
 
 @dataclass(frozen=True)
 class _Built:
     """What `_build_dataset` wrote, as far as the checks need it."""
 
-    previous_index: Mapping[str, Any] | None
     accepted_loss: int
     expired: bool
     """A source was too old, so its prices were left out."""
+    missing: list[str]
+    """Sources without any result to publish."""
 
 
 def run_pipeline(
@@ -284,6 +317,30 @@ def run_pipeline(
     if any(output.iterdir()):
         raise FileExistsError(f"Not empty: {output}")
 
+    def load_state(adapters: Sequence[SourceAdapter], part: str, optional: bool) -> _PreviousState:
+        """Before any source is read, because reading them takes hours."""
+        return _load_previous_state(
+            adapters=adapters,
+            descriptions=descriptions,
+            limits=limits,
+            previous_dir=previous_dir / part if previous_dir is not None else None,
+            previous_url=f"{previous_url.rstrip('/')}/{part}".rstrip("/") if previous_url else None,
+            cache_dir=work_dir / "previous" / part,
+            optional=optional,
+            accept_drop=accept_drop,
+            warnings=warnings,
+            log=log,
+        )
+
+    main_state = load_state(main_adapters, "", False)
+    sfoe_state: _PreviousState | None = None
+    sfoe_failure: Exception | None = None
+    if sfoe_adapter is not None:
+        try:
+            sfoe_state = load_state((sfoe_adapter,), "sfoe", True)
+        except Exception as error:  # The separate dataset must never block the main one.
+            sfoe_failure = error
+
     source_reasons: dict[str, str] = {}
     main = _build_dataset(
         output=output,
@@ -293,10 +350,7 @@ def run_pipeline(
         limits=limits,
         licence=ODBL,
         now=run_time,
-        previous_dir=previous_dir,
-        previous_url=previous_url,
-        cache_dir=work_dir / "previous",
-        previous_histories={},
+        previous=main_state,
         optional=False,
         accept_drop=accept_drop,
         source_reasons=source_reasons,
@@ -312,8 +366,9 @@ def run_pipeline(
     sfoe_other_files: list[str] = []
     if sfoe_adapter is not None:
         sfoe_output = output / "sfoe"
-        previous_histories: dict[str, History] = {}
         try:
+            if sfoe_state is None:
+                raise sfoe_failure or AssertionError("no state")
             sfoe = _build_dataset(
                 output=sfoe_output,
                 work_dir=work_dir,
@@ -322,10 +377,7 @@ def run_pipeline(
                 limits=limits,
                 licence=SFOE_LICENCE,
                 now=run_time,
-                previous_dir=previous_dir / "sfoe" if previous_dir is not None else None,
-                previous_url=f"{previous_url.rstrip('/')}/sfoe" if previous_url else None,
-                cache_dir=work_dir / "previous" / "sfoe",
-                previous_histories=previous_histories,
+                previous=sfoe_state,
                 optional=True,
                 accept_drop=accept_drop,
                 source_reasons=source_reasons,
@@ -336,7 +388,7 @@ def run_pipeline(
             sfoe_report = check_dataset(
                 sfoe_output,
                 limits,
-                sfoe.previous_index,
+                sfoe_state.index,
                 accepted_loss=sfoe_loss,
                 other_files=_files_below(sfoe_output, "history"),
                 require_price=not sfoe.expired,
@@ -349,14 +401,14 @@ def run_pipeline(
             warnings.append("sfoe/: left out of this publication")
             shutil.rmtree(sfoe_output, ignore_errors=True)
             # The next run still needs the last good result.
-            for name, saved_history in previous_histories.items():
+            for name, saved_history in (sfoe_state.histories if sfoe_state is not None else {}).items():
                 history.save(sfoe_output / "history" / f"{name}.json.gz", saved_history)
         sfoe_other_files = [f"sfoe/{path}" for path in _files_below(sfoe_output)]
 
     checked_main = check_dataset(
         output,
         limits,
-        main.previous_index,
+        main_state.index,
         accepted_loss=main.accepted_loss,
         other_files=[*_files_below(output, "history"), *sfoe_other_files],
     )
@@ -368,6 +420,7 @@ def run_pipeline(
         sfoe_accepted_loss=sfoe_loss,
         source_reasons=source_reasons,
         source_warnings=warnings,
+        missing_sources=main.missing,
     )
 
 
@@ -403,6 +456,80 @@ def _exchange_rates(
         return read_rates(previous), previous
 
 
+def _publishable(adapter: SourceAdapter, descriptions: Mapping[str, SourceDescription]) -> Callable[[str, str], bool]:
+    """Whether points of a source and part, which is empty if the source has none, may be published."""
+    return lambda source, part: (
+        (f"{source}/{part}" if part else source) in descriptions
+        and (adapter.sub_sources is None or part in adapter.sub_sources)
+    )
+
+
+def _load_previous_state(
+    *,
+    adapters: Sequence[SourceAdapter],
+    descriptions: Mapping[str, SourceDescription],
+    limits: PriceLimits,
+    previous_dir: Path | None,
+    previous_url: str | None,
+    cache_dir: Path,
+    optional: bool,
+    accept_drop: Collection[str],
+    warnings: list[str],
+    log: Callable[[str], None],
+) -> _PreviousState:
+    """The published index and histories, each history as the rules of today leave it.
+
+    With `optional`, state that cannot be downloaded is only noted, since nothing is lost if every
+    source gives a new result, and a damaged index is ignored.
+    """
+    state = _PreviousState()
+    try:
+        state.index = _load_previous_index(previous_dir, previous_url, cache_dir)
+    except PreviousStateError as error:
+        # Only a failed download is worth another run, so an override does not help against it.
+        if isinstance(error.__cause__, DownloadError):
+            if not optional:
+                raise
+            state.index_error = error
+        elif optional or "all" in accept_drop:
+            warnings.append(f"previous index.json ignored: {error}")
+        else:
+            raise
+
+    for adapter in adapters:
+        try:
+            path = _previous_file(previous_dir, previous_url, f"history/{adapter.name}.json.gz", cache_dir)
+            loaded = history.load(path) if path is not None else None
+        except PreviousStateError as error:
+            if not optional:
+                raise
+            state.errors[adapter.name] = error
+            continue
+        except HistoryError as error:
+            state.unusable[adapter.name] = str(error)
+            log(f"[{adapter.name}] previous history ignored: {error}")
+            continue
+        if loaded is None:
+            continue
+        publishable = _publishable(adapter, descriptions)
+        good = loaded.good
+        points = tuple(p for p in good.points if publishable(p.source, p.sub_source or ""))
+        if len(points) != len(good.points):
+            log(f"[{adapter.name}] {len(good.points) - len(points)} points of the history are no longer published")
+        if adapter.current_rules is not None:
+            problems: Counter[str] = Counter()
+            points = tuple(adapter.current_rules(points, problems))
+            for problem, count in sorted(problems.items()):
+                log(f"[{adapter.name}] history, {problem}: {count}")
+        # The new result follows the rules of today as well, so a stricter rule is no drop.
+        if points != good.points:
+            counts = _count_source(points, good.run_time, limits.units_per_euro)
+            loaded = replace(loaded, good=replace(good, points=points, counts=counts))
+        if points:
+            state.histories[adapter.name] = loaded
+    return state
+
+
 def _build_dataset(
     *,
     output: Path,
@@ -412,20 +539,17 @@ def _build_dataset(
     limits: PriceLimits,
     licence: Licence,
     now: datetime,
-    previous_dir: Path | None,
-    previous_url: str | None,
-    cache_dir: Path,
-    previous_histories: dict[str, History],
+    previous: _PreviousState,
     optional: bool,
     accept_drop: Collection[str],
     source_reasons: dict[str, str],
     warnings: list[str],
     log: Callable[[str], None],
 ) -> _Built:
-    """Writes one dataset with its histories. `previous_histories` receives those of the previous run.
+    """Writes one dataset with its histories.
 
-    With `optional`, published state that cannot be downloaded does not end the run if every source
-    gives a new result, since nothing is lost then.
+    A `PreviousStateError` ends the run. With `optional`, that is raised only if the state could not
+    be downloaded and there is no new result; other problems with it affect only this dataset.
     """
     all_points: list[ChargingPoint] = []
     source_times: dict[str, datetime] = {}
@@ -433,55 +557,14 @@ def _build_dataset(
     histories_to_save: list[tuple[str, History]] = []
     accepted_loss = 0
     expired = False
-
-    previous_index: Mapping[str, Any] | None = None
-    index_error: PreviousStateError | None = None
-    try:
-        previous_index = _load_previous_index(previous_dir, previous_url, cache_dir)
-    except PreviousStateError as error:
-        # An override helps against a damaged file only. A failed download is worth another run.
-        if "all" in accept_drop and not isinstance(error.__cause__, DownloadError):
-            warnings.append(f"previous index.json ignored: {error}")
-        elif optional:
-            index_error = error
-        else:
-            raise
+    missing: list[str] = []
 
     for adapter in adapters:
         source_dir = work_dir / adapter.name
         source_dir.mkdir(parents=True, exist_ok=True)
         problems: Counter[str] = Counter()
-        previous_history: History | None = None
-        unreadable = "missing"
-        state_error = index_error
-        rel = f"history/{adapter.name}.json.gz"
-        try:
-            path = _previous_file(previous_dir, previous_url, rel, cache_dir)
-            if path is not None:
-                previous_history = history.load(path)
-        except PreviousStateError as error:
-            if not optional:
-                raise
-            state_error = error
-        except HistoryError as error:
-            unreadable = f"unusable ({error})"
-            log(f"[{adapter.name}] previous history ignored: {error}")
-
-        def publishable(source: str, sub_source: str, adapter: SourceAdapter = adapter) -> bool:
-            key = f"{source}/{sub_source}" if sub_source else source
-            return key in descriptions and (adapter.sub_sources is None or sub_source in adapter.sub_sources)
-
-        if previous_history is not None:
-            good = previous_history.good
-            kept = tuple(p for p in good.points if publishable(p.source, p.sub_source or ""))
-            if len(kept) != len(good.points):
-                log(f"[{adapter.name}] {len(good.points) - len(kept)} points of the history are no longer published")
-                counts = _count_source(kept, good.run_time, limits.units_per_euro)
-                previous_history = (
-                    replace(previous_history, good=replace(good, points=kept, counts=counts)) if kept else None
-                )
-        if previous_history is not None:
-            previous_histories[adapter.name] = previous_history
+        previous_history = previous.histories.get(adapter.name)
+        state_error = previous.errors.get(adapter.name) or previous.index_error
 
         new_result: Result | None = None
         failure = ""
@@ -495,6 +578,11 @@ def _build_dataset(
             log(f"[{adapter.name}] failed: {failure}")
         for problem, count in sorted(problems.items()):
             log(f"[{adapter.name}] {problem}: {count}")
+        if adapter.warn_about is not None:
+            # One warning for all, because GitHub shows only the first ten of a step.
+            to_check = [f"{problem}: {count}" for problem, count in sorted(problems.items()) if adapter.warn_about in problem]
+            if to_check:
+                warnings.append(f"{adapter.name}: published without price, {'; '.join(to_check)}")
 
         drop_ok = "all" in accept_drop or adapter.name in accept_drop
         usable = new_result is not None and bool(new_result.points) and bool(new_result.counts.sites)
@@ -503,18 +591,25 @@ def _build_dataset(
                 raise state_error
             warnings.append(f"{adapter.name}: new result published without comparison, {state_error}")
         if previous_history is None:
-            listed = _listed_counts(previous_index, adapter.name, publishable)
+            listed = _listed_counts(previous.index, adapter.name, _publishable(adapter, descriptions))
             if listed is not None:
                 lower = not usable or any(
                     value * 100 < before * (100 - _MAX_DROP)
                     for value, before in zip((len(new_result.points), new_result.counts.priced_points), listed)
                 )
-                problem = f"{adapter.name} is published, but its history is {unreadable}"
+                unusable = previous.unusable.get(adapter.name)
+                problem = (
+                    f"{adapter.name} is published, but its history is"
+                    f" {'missing' if unusable is None else f'unusable ({unusable})'}"
+                )
                 if lower and not drop_ok:
-                    raise PreviousStateError(
+                    raise (_OptionalStateError if optional else PreviousStateError)(
                         f"{problem} and there is no new result that could replace it."
                         f" To publish anyway, accept a drop of {adapter.name}."
                     )
+                if lower:
+                    # The index states no sites per source. A source has at most as many sites as points.
+                    accepted_loss += max(listed[0] - (new_result.counts.sites if usable else 0), 0)
                 warnings.append(problem)
 
         choice = history.choose(new_result, previous_history, now, accept_drop=drop_ok)
@@ -525,6 +620,7 @@ def _build_dataset(
         )
         detail = f"{choice.reason} ({failure})" if failure else str(choice.reason)
         if not choice.points:
+            missing.append(adapter.name)
             warnings.append(f"{adapter.name}: not in the dataset, {detail}")
         elif choice.reason not in (Reason.NEW, Reason.FIRST):
             if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED):
@@ -559,7 +655,7 @@ def _build_dataset(
     write_dataset(output, sites, source_infos, created=now, licence=licence)
     for name, saved_history in histories_to_save:
         history.save(output / "history" / f"{name}.json.gz", saved_history)
-    return _Built(previous_index, accepted_loss, expired)
+    return _Built(accepted_loss, expired, missing)
 
 
 def _listed_counts(
@@ -731,6 +827,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     if summary.sfoe_report is not None:
         for problem in (*summary.sfoe_report.warnings, *summary.sfoe_report.errors):
             print(_annotation("warning", f"sfoe: {problem}"))
+    if (outputs := os.environ.get("GITHUB_OUTPUT")) and not summary.report.errors:
+        # For the last step of the workflow, which reports them after the publication.
+        with open(outputs, "a", encoding="utf-8") as file:
+            file.write(f"missing_sources={' '.join(summary.missing_sources)}\n")
 
     return 1 if summary.report.errors else 0
 

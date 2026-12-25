@@ -4,6 +4,7 @@ import io
 import tempfile
 import unittest
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -374,6 +375,120 @@ class RunPipelineTest(unittest.TestCase):
         )
         self.assertNotIn("export", json.loads((output / "index.json").read_bytes())["sources"])
 
+    def test_accepting_a_drop_replaces_a_large_source_without_history(self):
+        published = self.publish(export=10)
+        damaged = self.publish("published-damaged", export=10)
+        (damaged / "history" / "export.json.gz").write_bytes(gzip.compress(b"broken"))
+        for name, previous, broken, export, sites in (
+            ("missing", published, {"history/export.json.gz": 404}, _failing_adapter("export"), 1),
+            ("damaged", damaged, None, _failing_adapter("export"), 1),
+            ("lower", published, {"history/export.json.gz": 404}, _adapter("export", _points("export", 2)), 2),
+        ):
+            for accept in ("export", "all"):
+                with self.subTest(name, accept=accept):
+                    output, summary, _ = self.next_run(
+                        f"{name}-{accept}", previous, broken=broken, export=export, accept_drop=(accept,)
+                    )
+                    self.assertEqual([], summary.report.errors)
+                    self.assertEqual(sites, json.loads((output / "index.json").read_bytes())["sites"])
+
+    def test_fewer_prices_do_not_replace_a_source_without_history(self):
+        published = self.publish(export=10)
+        broken = {"history/export.json.gz": 404}
+        points = _points("export", 10)
+        for priced, accepted in ((7, True), (6, False)):
+            export = _adapter("export", points[:priced] + [replace(p, tariffs=()) for p in points[priced:]])
+            with self.subTest(priced=priced):
+                if accepted:
+                    _, summary, _ = self.next_run("seven", published, broken=broken, export=export)
+                    self.assertEqual([], summary.report.errors)
+                else:
+                    with self.assertRaises(PreviousStateError):
+                        self.next_run("six", published, broken=broken, export=export)
+
+    def test_unusable_swiss_state_leaves_only_switzerland_out(self):
+        history_file, index_file = "sfoe/history/sfoe.json.gz", "sfoe/index.json"
+        failing = _failing_adapter("sfoe")
+        published = self.publish()
+        damaged = self.publish("damaged-history")
+        (damaged / history_file).write_bytes(gzip.compress(b"broken"))
+        for name, previous, broken in (("404", published, {history_file: 404}), ("damaged", damaged, None)):
+            with self.subTest(name):
+                output, summary, _ = self.next_run(f"sfoe-{name}", previous, broken=broken, sfoe=failing)
+                self.assertEqual([], summary.report.errors)
+                self.assertTrue((output / "index.json").exists())
+                self.assertFalse((output / "sfoe").exists())
+                self.assertIn("sfoe/: left out of this publication", summary.source_warnings)
+                self.assertEqual([], summary.missing_sources)
+
+        (published / index_file).write_bytes(b"broken")
+        output, summary, _ = self.next_run("sfoe-index", published, sfoe=failing)
+        self.assertEqual([], summary.report.errors)
+        self.assertTrue((output / index_file).exists())
+        self.assertTrue(any("index.json ignored" in w for w in summary.source_warnings))
+        with self.assertRaises(PreviousStateError):
+            self.next_run("sfoe-503", published, broken={index_file: 503}, sfoe=failing)
+
+    def test_published_state_is_loaded_before_any_source(self):
+        published = self.publish()
+        fetched: list[str] = []
+
+        def fetch(_dir: Path, _problems: Counter[str], _now: datetime):
+            fetched.append("direct")
+            return _points("direct"), NOW
+
+        with self.assertRaises(PreviousStateError):
+            self.next_run(
+                "late", published, broken={"history/export.json.gz": 503}, direct=SourceAdapter("direct", fetch)
+            )
+        self.assertEqual([], fetched)
+
+    def with_rule(self, adapter: SourceAdapter, last: int) -> SourceAdapter:
+        """The adapter with a rule that hides the prices of all operators after the one with this number."""
+
+        def rule(points, problems: Counter[str]):
+            for p in points:
+                hidden = int((p.operator or "").split()[1]) > last
+                problems["hidden"] += hidden
+                yield replace(p, tariffs=()) if hidden else p
+
+        def fetch(directory: Path, problems: Counter[str], now: datetime):
+            points, data_time = adapter.fetch(directory, problems, now)
+            return list(rule(points, problems)), data_time
+
+        return replace(adapter, fetch=fetch, current_rules=rule)
+
+    def test_rules_of_a_source_apply_to_its_history(self):
+        published = self.publish(export=10)
+        output, summary, _ = self.next_run(
+            "rule-failed", published, export=self.with_rule(_failing_adapter("export"), 3)
+        )
+        self.assertEqual("source failed", summary.source_reasons["export"])
+        self.assertEqual(4, json.loads((output / "index.json").read_bytes())["sources"]["export"]["pricedPoints"])
+
+        # A stricter rule is no drop, but fewer prices under the same rule are.
+        _, summary, _ = self.next_run(
+            "rule-new", published, export=self.with_rule(_adapter("export", _points("export", 10)), 3)
+        )
+        self.assertEqual("new result", summary.source_reasons["export"])
+        fewer = [replace(p, tariffs=()) if i > 1 else p for i, p in enumerate(_points("export", 10))]
+        _, summary, _ = self.next_run("rule-drop", published, export=self.with_rule(_adapter("export", fewer), 3))
+        self.assertEqual("new result is more than 30% lower", summary.source_reasons["export"])
+
+    def test_problems_that_need_a_check_are_warnings(self):
+        def fetch(_dir: Path, problems: Counter[str], _now: datetime):
+            problems.update({"price of A differs": 3, "price of B differs": 1, "other": 5})
+            return _points("direct"), NOW
+
+        adapter = SourceAdapter("direct", fetch, warn_about="differs")
+        _, summary, _ = self.next_run("check", None, direct=adapter)
+        self.assertEqual(
+            ["direct: published without price, price of A differs: 3; price of B differs: 1"], summary.source_warnings
+        )
+        [germany] = [a for a in run.MAIN_ADAPTERS if a.name == "ocpdb"]
+        self.assertIsNotNone(germany.warn_about)
+        self.assertIsNotNone(germany.current_rules)
+
     def test_published_source_with_damaged_history(self):
         published = self.publish()
         (published / "history" / "export.json.gz").write_bytes(gzip.compress(b"broken"))
@@ -404,12 +519,14 @@ class RunPipelineTest(unittest.TestCase):
         published = self.publish(age=15 * DAY)
         _, summary, _ = self.next_run("reused", published, export=_failing_adapter("export"))
         [warning] = summary.source_warnings
+        self.assertEqual([], summary.missing_sources)
         for part in ("export: source failed (RuntimeError: boom)", "using the result of 2026-", "expired"):
             self.assertIn(part, warning)
         _, summary, _ = self.next_run("missing", None, export=_failing_adapter("export"))
         self.assertEqual(
             ["export: not in the dataset, source failed (RuntimeError: boom)"], summary.source_warnings
         )
+        self.assertEqual(["export"], summary.missing_sources)
 
     def run_with_rates(self, name: str, published: Path | None, today: bytes | None):
         def download_rates(directory: Path) -> Path:
@@ -467,6 +584,16 @@ class MainTest(unittest.TestCase):
         self.assertEqual("::warning::ocpdb: source failed\n::warning::sfoe: broken file\n", out)
         code, out = self.main(return_value=run.RunSummary(Report(errors=["bad"]), None, 0, 0, {}, []))
         self.assertEqual((1, "::error::main: bad\n"), (code, out))
+
+    def test_missing_sources_are_an_output_of_the_step_if_the_rest_is_published(self):
+        for errors, expected in (([], "missing_sources=ocpdb osm\n"), (["bad"], "")):
+            summary = run.RunSummary(Report(errors=errors), None, 0, 0, {}, [], ["ocpdb", "osm"])
+            with tempfile.TemporaryDirectory() as directory, self.subTest(errors=errors):
+                file = Path(directory) / "output"
+                file.touch()
+                with patch.dict("os.environ", {"GITHUB_OUTPUT": str(file)}):
+                    self.assertEqual(len(errors), self.main(return_value=summary)[0])
+                self.assertEqual(expected, file.read_text("utf-8"))
 
     def test_unreadable_previous_state_is_an_error(self):
         code, out = self.main(side_effect=PreviousStateError("no index"))

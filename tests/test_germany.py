@@ -17,6 +17,8 @@ from ev_price_data.prices import price_of
 from ev_price_data.sources import germany
 from ev_price_data.sources.germany import ENABLED_SUB_SOURCES, download_files, read_points
 
+from .examples import point, tariff as raw_tariff
+
 NOW = datetime(2026, 12, 25, 12, tzinfo=UTC)
 CHANGED = "2026-12-24T10:00:00Z"
 
@@ -658,6 +660,42 @@ class GermanyTest(unittest.TestCase):
         self.assertIsNone(self.price(missing))
         self.assertEqual(self.problems["tariff: ID not in the list"], 1)
 
+    def test_rules_apply_to_points_of_an_earlier_run(self) -> None:
+        def old(name: str, operator: str, sub_source: str, price: str, **fields: Any) -> ChargingPoint:
+            return point(
+                raw_tariff(price, use=TariffUse.AD_HOC),
+                source="ocpdb",
+                sub_source=sub_source,
+                point_id=name,
+                operator=operator,
+                current=Current.DC,
+                power_kw=300,
+                **fields,
+            )
+
+        points = [
+            old("confirmed", "Allego", "datex2_ecomovement", "0.77"),
+            old("not confirmed", "reev GmbH", "datex2_ecomovement", "0.77"),
+            old("differs", "Allego", "datex2_ecomovement", "0.90"),
+            old("limited", "Fastned", "datex2_ecomovement", "0.69"),
+            old("doubted", "Aral pulse", "datex2_enbw", "0.79"),
+            old("surcharged", "Someone", "datex2_e_clearing_net", "0.62", evse_id="DE*GFX*E1"),
+            old("other", "Someone", "datex2_enbw", "0.59"),
+            old("abroad", "Someone", "datex2_enbw", "0.59", latitude=38.59, longitude=-7.91),
+        ]
+        problems: Counter[str] = Counter()
+        until = datetime(2027, 1, 1).date()
+        limited = tuple(
+            c._replace(until=until) if c.operator == "Fastned" else c for c in germany._CONFIRMED_PRICES
+        )
+        with patch.object(germany, "_CONFIRMED_PRICES", limited):
+            once = list(germany.with_current_rules(points, problems))
+            self.assertEqual(once, list(germany.with_current_rules(once, Counter())))
+        self.assertEqual([p.point_id for p in once], [p.point_id for p in points][:-1])
+        self.assertEqual([p.point_id for p in once if self.price(p)], ["confirmed", "limited", "other"])
+        self.assertIsNotNone(once[3].tariffs[0].valid_until)
+        self.assertEqual(problems["point: position not in Germany"], 1)
+
     def test_download_is_sequential_and_waits_after_429(self) -> None:
         calls: list[str] = []
         sleeps: list[float] = []
@@ -689,15 +727,19 @@ class GermanyTest(unittest.TestCase):
         self.assertEqual(sleeps[1:], [60, 60, 60, 60])
         self.assertIn("source_uid=datex2_enbw", calls[-1])
 
-    def rate_limited(self, retry_after: str | None, clock: Any) -> tuple[list[str], list[float]]:
-        """The requests and pauses until a download that only gets 429 gives up."""
+    def rate_limited(
+        self, retry_after: str | None, clock: Any, status: int = 429
+    ) -> tuple[list[str], list[float]]:
+        """The requests and pauses until a download that only gets this status gives up."""
         calls: list[str] = []
         sleeps: list[float] = []
 
         def fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:
             calls.append(request.full_url)
+            if len(calls) > 50:
+                raise AssertionError("does not give up")
             headers = {} if retry_after is None else {"Retry-After": retry_after}
-            raise HTTPError(request.full_url, 429, "Too Many Requests", headers, None)  # type: ignore[arg-type]
+            raise HTTPError(request.full_url, status, "Refused", headers, None)  # type: ignore[arg-type]
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -708,13 +750,29 @@ class GermanyTest(unittest.TestCase):
         return calls, sleeps
 
     def test_download_does_not_wait_longer_than_an_hour(self) -> None:
-        calls, sleeps = self.rate_limited("86400", lambda _: 0.0)
-        self.assertEqual((1, []), (len(calls), sleeps))
+        # Much less than the time for all pages, so only the limit for one pause applies.
+        for retry_after in ("3601", "7200"):
+            with self.subTest(retry_after=retry_after):
+                calls, sleeps = self.rate_limited(retry_after, lambda _: 0.0)
+                self.assertEqual((1, []), (len(calls), sleeps))
 
     def test_download_gives_up_at_its_deadline(self) -> None:
         # Each request takes so long that only one pause still fits before the end.
-        calls, sleeps = self.rate_limited(None, lambda sleeps: len(sleeps) * (germany.MAX_DOWNLOAD_SECONDS - 599.0))
-        self.assertEqual((2, [600.0]), (len(calls), sleeps))
+        calls, sleeps = self.rate_limited(None, lambda sleeps: len(sleeps) * (germany.MAX_DOWNLOAD_SECONDS - 1199.0))
+        self.assertEqual((2, [1200.0]), (len(calls), sleeps))
+
+    def test_download_survives_a_long_block(self) -> None:
+        # Until the deadline, with the pauses as the only time that passes.
+        calls, sleeps = self.rate_limited(None, sum)
+        self.assertEqual((13, [1200.0] * 12), (len(calls), sleeps))
+        # A pause that the server states is respected, but at least 10 minutes long.
+        for stated, pause in (("1800", 1800.0), ("0", 600.0)):
+            with self.subTest(stated=stated):
+                self.assertEqual({pause}, set(self.rate_limited(stated, sum)[1]))
+
+    def test_download_repeats_other_failures_only_a_few_times(self) -> None:
+        calls, sleeps = self.rate_limited(None, sum, status=503)
+        self.assertEqual((4, [5, 10, 20]), (len(calls), sleeps))
 
 
 if __name__ == "__main__":

@@ -44,7 +44,11 @@ PAGE_SIZE = 1000
 PAGE_PAUSE_SECONDS = 60
 RATE_LIMIT_PAUSE_SECONDS = 600
 """Minimum wait after HTTP 429, matching the server's bulk-request limit."""
+UNSTATED_RATE_LIMIT_PAUSE_SECONDS = 1200
+"""Wait after HTTP 429 if the server does not say how long. Blocks of about 20 minutes and more were seen."""
 MAX_ATTEMPTS = 4
+"""For other failures of the same page. After HTTP 429 only the time for all pages is limited, since a block can
+last longer than a few pauses."""
 LONGEST_RETRY_AFTER_SECONDS = 3600
 """If the server asks for a longer pause, it is not asked again."""
 MAX_DOWNLOAD_SECONDS = 4 * 3600
@@ -143,6 +147,8 @@ class _Confirmed(NamedTuple):
 _CONFIRMED_SUB_SOURCE = "datex2_ecomovement"
 _CONFIRMED_TOLERANCE = Decimal("0.01")
 _CHECKED = date(2026, 12, 25)
+DIFFERS_FROM_CONFIRMED = "differs from the one confirmed"
+"""Part of the problem that counts the prices for which `_CONFIRMED_PRICES` may need a new check."""
 
 # The only prices used from datex2_ecomovement, because many others there differ from what the operators
 # charge without a contract. If the price of a point differs from the one here, it is unknown and counted.
@@ -267,7 +273,8 @@ def _download_pages(
 def _download_page(url: str, target: Path, *, sleep: Callable[[float], None]) -> None:
     part = target.with_name(target.name + ".part")
     try:
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        failures = 0
+        while True:
             try:
                 _fetch(url, part)
             except HTTPError as error:
@@ -276,17 +283,22 @@ def _download_page(url: str, target: Path, *, sleep: Callable[[float], None]) ->
                     raise DownloadError(f"{url}: status {error.code}") from error
                 pause = _requested_pause(error.headers.get("Retry-After"))
                 if error.code == 429:
-                    pause = max(pause or 0.0, RATE_LIMIT_PAUSE_SECONDS)
+                    if pause is None:
+                        pause = UNSTATED_RATE_LIMIT_PAUSE_SECONDS
+                    pause = max(pause, RATE_LIMIT_PAUSE_SECONDS)
+                else:
+                    failures += 1
                 problem: Exception = error
             except (OSError, HTTPException) as error:
+                failures += 1
                 pause, problem = None, error
             else:
                 part.replace(target)
                 return
             if pause is None:
-                pause = 5 * 2 ** (attempt - 1)
-            if attempt == MAX_ATTEMPTS or pause > LONGEST_RETRY_AFTER_SECONDS:
-                raise DownloadError(f"{url}: {problem} (attempt {attempt})") from problem
+                pause = 5 * 2 ** (failures - 1)
+            if failures == MAX_ATTEMPTS or pause > LONGEST_RETRY_AFTER_SECONDS:
+                raise DownloadError(f"{url}: {problem} (failure {failures})") from problem
             sleep(pause)
     finally:
         part.unlink(missing_ok=True)
@@ -334,6 +346,18 @@ def read_points(
     by_evse = _associations((item for path in associations for item in _items(path)), enabled, problems)
     for sub_source, paths in locations_by_source.items():
         yield from _read_sub_source(sub_source, paths, by_tariff, by_evse, problems)
+
+
+def with_current_rules(points: Iterable[ChargingPoint], problems: Counter[str]) -> Iterator[ChargingPoint]:
+    """Points of an earlier run as the rules for positions and prices leave them today.
+
+    Points that already follow the rules stay the same.
+    """
+    for point in points:
+        if is_inside_or_near(OUTLINE, point.latitude, point.longitude, _BORDER_MARGIN_KM):
+            yield _with_price_rules(point, problems)
+        else:
+            problems["point: position not in Germany"] += 1
 
 
 def _read_sub_source(
@@ -430,17 +454,7 @@ def _point(
     uid = _text(evse.get("uid"))
     evse_id = _text(evse.get("evse_id"))
     used, updated = _tariffs_of(sub_source, uid, by_tariff, by_evse, problems)
-    if sub_source == "datex2_e_clearing_net" and (issue := _e_clearing_issue(evse_id)) is not None:
-        problems[f"point: e-clearing.net {issue}"] += 1
-        used = (_UNKNOWN_TARIFF,)
     operator = location.get("operator") if isinstance(location.get("operator"), dict) else {}
-    operator_name = _text(operator.get("name"))
-    if (
-        sub_source != _CONFIRMED_SUB_SOURCE
-        and (doubted := _doubted_operator(evse_id, operator_name)) is not None
-    ):
-        problems[f"point: price of {doubted} doubted"] += 1
-        used = (_UNKNOWN_TARIFF,)
     point = ChargingPoint(
         source=SOURCE,
         sub_source=sub_source,
@@ -450,7 +464,7 @@ def _point(
         longitude=longitude,
         point_id=uid,
         evse_id=evse_id,
-        operator=operator_name,
+        operator=_text(operator.get("name")),
         party=_party(operator.get("emobility_uid")),
         site_name=_text(location.get("name")),
         power_kw=power,
@@ -458,7 +472,21 @@ def _point(
         updated=updated or _moment(evse.get("last_updated")),
         tariffs=used,
     )
-    return _with_confirmed_price(point, problems) if sub_source == _CONFIRMED_SUB_SOURCE else point
+    return _with_price_rules(point, problems)
+
+
+def _with_price_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
+    """The point without a price that cannot be trusted. Applying the rules again changes nothing."""
+    if point.sub_source == _CONFIRMED_SUB_SOURCE:
+        return _with_confirmed_price(point, problems)
+    trusted = True
+    if point.sub_source == "datex2_e_clearing_net" and (issue := _e_clearing_issue(point.evse_id)) is not None:
+        problems[f"point: e-clearing.net {issue}"] += 1
+        trusted = False
+    if (doubted := _doubted_operator(point.evse_id, point.operator)) is not None:
+        problems[f"point: price of {doubted} doubted"] += 1
+        trusted = False
+    return point if trusted else replace(point, tariffs=(_UNKNOWN_TARIFF,))
 
 
 def _with_confirmed_price(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
@@ -476,7 +504,7 @@ def _with_confirmed_price(point: ChargingPoint, problems: Counter[str]) -> Charg
         amount is not None and any(abs(amount - price) <= _CONFIRMED_TOLERANCE for price in confirmed.prices)
         for amount in amounts
     ):
-        problems[f"point: price of {confirmed.operator} differs from the one confirmed on {confirmed.checked}"] += 1
+        problems[f"point: price of {confirmed.operator} {DIFFERS_FROM_CONFIRMED} on {confirmed.checked}"] += 1
     elif confirmed.until is None:
         return point
     else:

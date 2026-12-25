@@ -40,7 +40,7 @@ For each source, on its own, so that the failure of one does not affect another:
 1. Read its points.
 2. `without_tesla`: decides by operator name, party, EVSE ID and source, never by the name of the site.
 3. Count its sites and its points with a price.
-4. `history.load`, then `history.choose` with the new result, or without one if reading failed. It returns the points to use, the time of their data, the reason for the log, and the history to save. Points of a part that is no longer enabled are removed from a history first.
+4. `history.choose` with the history and the new result, or without one if reading failed. It returns the points to use, the time of their data, the reason for the log, and the history to save.
 5. `history.save`.
 
 Then with the points of all sources, the preferred source first:
@@ -56,14 +56,14 @@ The history files are published with the dataset, and `check_dataset` is told th
 
 ## The published state
 
-Each run reads `index.json` and the histories of the run before from the published files:
+Each run reads `index.json` and the histories of the run before from the published files, before it reads any source. Points of a part that is no longer enabled are removed from a history, and the German rules for positions and prices are applied to it again. So a withdrawn price does not return with an old result, and a stricter rule does not count as a drop of the source.
 
 - A file that does not exist (status 404) means that there is none. Any other failure to download it ends the run, and the published version stays.
-- If the index lists a source whose history is missing or unusable, the run goes on only with a new result of that source that is at most 30% below what the index states. To publish anyway, accept a drop of the source (`accept_drop` of the workflow, `--accept-drop` of the runner).
-- The Swiss dataset in `sfoe/` never ends the run for the other one. If it cannot be built or fails its checks, it is left out and its history kept. Only if its published state cannot be downloaded and there is also no new Swiss result does the run end, as going on would lose that state.
+- If the index lists a source whose history is missing or unusable, the run goes on only with a new result of that source that is at most 30% below what the index states. To publish anyway, accept a drop of the source (`accept_drop` of the workflow, `--accept-drop` of the runner). All points that the index states for it can then be lost.
+- The Swiss dataset in `sfoe/` never ends the run for the other one. If it cannot be built or fails its checks, it is left out with a warning, and its history is kept if there is a usable one. A damaged index of it is ignored. Only if the download of its published state fails, other than with status 404, and there is also no new Swiss result does the run end, as going on would lose that state.
 - If today's exchange rates cannot be loaded, those published by an earlier run are used, if they are at most 30 days old. They only decide whether a price is plausible.
 
-Every source that is missing, reused or expired is shown as a warning of the workflow run. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany gives up after 4 hours, or if the server asks for a pause of more than an hour, and its history is then used.
+Every source that is missing, reused or expired is shown as a warning of the workflow run, and so are German prices that differ from the confirmed ones. If a source other than the Swiss one is missing, the rest is published, and the last step then fails and names it. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany waits 20 minutes whenever the server blocks it without saying for how long. It gives up after 4 hours, or if the server asks for a pause of more than an hour, and its history is then used.
 
 ## Price rules
 
