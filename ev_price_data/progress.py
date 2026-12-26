@@ -81,7 +81,7 @@ class _Source:
 class Progress(logging.Handler):
     """Collects from the log records what each source and stage is doing.
 
-    A record can carry `state` (running, done, failed, kept), `seconds`, `points`, `priced` and `reason` of
+    A record can carry `state` (running, done, partial, failed, kept), `seconds`, `points`, `priced` and `reason` of
     its source, or `stage` and `seconds` of a stage.
     """
 
@@ -125,7 +125,7 @@ class Progress(logging.Handler):
             kept = f", kept: {names}" if names else ""
             if conclusion is not None:
                 return f"{conclusion} after {elapsed}{kept}"
-            done = sum(s.state in ("done", "failed") for s in self.sources.values())
+            done = sum(s.state in ("done", "partial", "failed") for s in self.sources.values())
             running = ", ".join(name for name, s in self.sources.items() if s.state == "running")
             stage = next((name for name, (_, seconds) in reversed(self.stages.items()) if seconds is None), "")
             now = f"reading {running}" if running else stage or "running"

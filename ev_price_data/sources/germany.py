@@ -50,7 +50,7 @@ SOURCE = "ocpdb"
 BASE_URL = "https://api.mobidata-bw.de/ocpdb/api/ocpi/3.0"
 PAGE_SIZE = 1000
 PAGE_PAUSE_SECONDS = 5
-"""Pause after each page."""
+"""Pause between two pages."""
 UNSTATED_RATE_LIMIT_PAUSES_SECONDS = (60, 120, 300, 600, 1200)
 """Waits after consecutive HTTP 429 for one page if the server does not say how long. The last one repeats, since
 blocks of about 20 minutes and more were seen."""
@@ -228,6 +228,10 @@ class _Skip(Exception):
     """The point cannot be used, for the reason given."""
 
 
+class DownloadGivenUp(DownloadError):
+    """The server must not be asked for anything more, whatever is still missing."""
+
+
 @dataclass(frozen=True)
 class _Tariff:
     tariff: RawTariff
@@ -267,7 +271,7 @@ class _Progress:
 
     def wait(self, seconds: float) -> None:
         if self.clock() + seconds > self.end:
-            raise DownloadError(f"{BASE_URL}: not finished within {MAX_DOWNLOAD_SECONDS} s")
+            raise DownloadGivenUp(f"{BASE_URL}: not finished within {MAX_DOWNLOAD_SECONDS} s")
         self.sleep(seconds)
 
 
@@ -286,21 +290,39 @@ def download_files(
     pause_seconds: float = PAGE_PAUSE_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-) -> tuple[list[Path], list[Path], dict[str, list[Path]]]:
+) -> tuple[list[Path], list[Path], dict[str, list[Path] | Exception]]:
     """Downloads tariffs, tariff associations and each sub-source's locations strictly sequentially.
 
-    Returns `(tariff_pages, association_pages, location_pages_by_sub_source)`.
-    Gives up if a pause would end more than `MAX_DOWNLOAD_SECONDS` after the start.
+    Returns `(tariff_pages, association_pages, location_pages_by_sub_source)`. A sub-source has either all
+    its pages or the reason why they are not complete. Then the next one is read, unless the server must not
+    be asked any more: if a pause would end more than `MAX_DOWNLOAD_SECONDS` after the start, or if the server
+    asks for one longer than `LONGEST_RETRY_AFTER_SECONDS`. Raises if tariffs or associations are not
+    complete, because then the prices of all sub-sources could be wrong or missing.
     """
     progress = _Progress(pause_seconds, sleep, clock, clock())
     tariffs = _download_pages("tariffs", "", directory, progress)
     associations = _download_pages("tariff-associations", "", directory, progress)
-    locations = {
-        sub_source: _download_pages("locations", sub_source, directory, progress) for sub_source in sub_sources
-    }
+    locations: dict[str, list[Path] | Exception] = {}
+    not_read: list[str] = []
+    for number, sub_source in enumerate(sub_sources):
+        pages_before = progress.pages
+        try:
+            locations[sub_source] = _download_pages("locations", sub_source, directory, progress)
+        except Exception as error:  # One sub-source failing must never affect another one.
+            locations[sub_source] = error
+            not_read.append(f"{sub_source} (failed after {progress.pages - pages_before} pages: {error})")
+            if isinstance(error, DownloadGivenUp):
+                not_started = sub_sources[number + 1 :]
+                locations |= dict.fromkeys(not_started, error)
+                not_read += [f"{name} (not started)" for name in not_started]
+                break
+    if not_read:
+        complete = [name for name, pages in locations.items() if not isinstance(pages, Exception)]
+        _LOG.warning("complete: %s; not complete: %s", ", ".join(complete) or "none", ", ".join(not_read))
     _LOG.info(
-        "download complete: %d pages, %.1f MB received (%.1f MB of JSON), %d answers with HTTP 429, "
+        "download %s: %d pages, %.1f MB received (%.1f MB of JSON), %d answers with HTTP 429, "
         "%.0f s waited for them, %.0f s in total",
+        "ended with a part of the sub-sources" if not_read else "complete",
         progress.pages,
         progress.wire_bytes / 1e6,
         progress.json_bytes / 1e6,
@@ -312,13 +334,14 @@ def download_files(
 
 
 def _download_pages(endpoint: str, sub_source: str, directory: Path, progress: _Progress) -> list[Path]:
+    """All pages of one query. Raises if one is missing."""
     prefix = f"{endpoint}-{sub_source}" if sub_source else endpoint
     query = f"&source_uid={sub_source}" if sub_source else ""
     pages: list[Path] = []
-    offset: int | None = 0
+    offset = 0
     for _ in range(_MAX_PAGES):
-        if offset is None:
-            return pages
+        if progress.pages and progress.page_pause:
+            progress.wait(progress.page_pause)
         path = directory / f"{prefix}-{offset:07d}.json"
         name = " ".join(filter(None, (endpoint, sub_source, f"offset {offset}")))
         url = f"{BASE_URL}/{endpoint}?limit={PAGE_SIZE}&offset={offset}{query}"
@@ -343,12 +366,11 @@ def _download_pages(endpoint: str, sub_source: str, directory: Path, progress: _
         )
         next_offset = payload.get("next_offset")
         if not items or not isinstance(next_offset, int) or isinstance(next_offset, bool) or next_offset <= offset:
-            if progress.page_pause:
-                progress.wait(progress.page_pause)
+            total = payload.get("total_count")
+            if isinstance(total, int) and offset + len(items) < total:
+                raise ValueError(f"The pages end after {offset + len(items)} of {total} items: {prefix}")
             return pages
         offset = next_offset
-        if progress.page_pause:
-            progress.wait(progress.page_pause)
     raise ValueError(f"More than {_MAX_PAGES} pages: {prefix}")
 
 
@@ -391,7 +413,8 @@ def _download_page(url: str, target: Path, name: str, progress: _Progress) -> _A
             if pause is None:
                 pause = 5 * 2 ** (failures - 1)
             if failures == MAX_ATTEMPTS or pause > LONGEST_RETRY_AFTER_SECONDS:
-                raise DownloadError(f"{url}: {problem} (failure {failures})") from problem
+                kind = DownloadError if pause <= LONGEST_RETRY_AFTER_SECONDS else DownloadGivenUp
+                raise kind(f"{url}: {problem} (failure {failures})") from problem
             rate_limited = isinstance(problem, HTTPError) and problem.code == 429
             if not rate_limited:
                 _LOG.warning("%s: request failed (%s), next attempt in %.0f s", page, problem, pause)

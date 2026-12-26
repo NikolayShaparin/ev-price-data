@@ -2,6 +2,7 @@
 
 Each source is decided on its own, so a failing source cannot affect another one. Its history is
 one compressed JSON file, which is published with the dataset and downloaded again by the next run.
+A source can consist of parts that are read separately. Then each part is decided like a source.
 
 A new result is rejected if it is empty, or if its number of sites or of priced points is more
 than 30% below that of the last good result, which is then used with its own data time. 14 days
@@ -9,6 +10,9 @@ after its successful run, its prices are no longer used. From then on a lower re
 if it is stable: over at least 7 days and 5 successful runs, every rejected result differed by at
 most 10% in both numbers from the first of them. A result that differs more starts a new series,
 and so does an empty one. A failed run neither counts nor ends a series.
+
+A part of a source can be so small that a few chargers are more than 30% of it. So a part may lose up to
+`SMALL_LOSS` sites and priced points at once, whatever its size, but never all its sites.
 """
 
 import gzip
@@ -31,6 +35,7 @@ FORMAT_VERSION = 1
 MAX_AGE = timedelta(days=14)
 STABLE_FOR = timedelta(days=7)
 STABLE_RUNS = 5
+SMALL_LOSS = 10
 # In percent.
 _MAX_DROP = 30
 _MAX_DEVIATION = 10
@@ -101,11 +106,14 @@ class Choice:
     """By how many sites an accepted lower result is below the one before it."""
 
 
-def choose(new: Result | None, history: History | None, now: datetime, *, accept_drop: bool = False) -> Choice:
+def choose(
+    new: Result | None, history: History | None, now: datetime, *, accept_drop: bool = False, tolerated_loss: int = 0
+) -> Choice:
     """Which result of one source to use. `new` is None if the source failed, `history` if there is none.
 
     With `accept_drop=True`, a non-empty new result is accepted even when more than 30% lower than the
-    previous good result (for example after an intentional change to the price rules).
+    previous good result (for example after an intentional change to the price rules). A loss of up to
+    `tolerated_loss` sites and priced points is never a drop.
     """
     empty = new is not None and (not new.points or not new.counts.sites)
     if history is None:
@@ -120,7 +128,7 @@ def choose(new: Result | None, history: History | None, now: datetime, *, accept
         reason = Reason.FAILED
     elif empty:
         reason, drop = Reason.EMPTY, None
-    elif not _is_dropped(new.counts, good.counts):
+    elif not is_dropped(new.counts, good.counts, tolerated_loss):
         return Choice(new.points, new.data_time, Reason.NEW, History(new))
     elif accept_drop:
         lost = max(good.counts.sites - new.counts.sites, 0)
@@ -139,9 +147,11 @@ def choose(new: Result | None, history: History | None, now: datetime, *, accept
     return Choice(points, good.data_time, reason, History(good, drop), expired)
 
 
-def _is_dropped(new: Counts, old: Counts) -> bool:
+def is_dropped(new: Counts, old: Counts, tolerated_loss: int = 0) -> bool:
     pairs = (new.sites, old.sites), (new.priced_points, old.priced_points)
-    return any(value * 100 < before * (100 - _MAX_DROP) for value, before in pairs)
+    return any(
+        value * 100 < before * (100 - _MAX_DROP) and before - value > tolerated_loss for value, before in pairs
+    )
 
 
 def _is_similar(counts: Counts, first: Counts) -> bool:

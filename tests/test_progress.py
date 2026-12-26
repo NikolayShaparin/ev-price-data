@@ -215,6 +215,28 @@ class ProgressTest(unittest.TestCase):
         self.assertRegex(table, r"\| ndw \| done \| 0:00:0\d \| 1 \| 1 \| first result \|")
         self.assertRegex(table, r"\| ocpdb \| failed \| 0:00:0\d \| - \| - \| source failed \(RuntimeError: boom\) \|")
 
+    def test_partial_result_is_shown_in_the_row_of_its_source(self):
+        def fetch(_directory, _problems, _now):
+            points = [point(tariff("0.49"), source="ocpdb", sub_source="datex2_enbw")]
+            return {"datex2_enbw": points, "datex2_ewe": RuntimeError("boom"), "datex2_taubert": RuntimeError("late")}, NOW
+
+        adapter = run.SourceAdapter("ocpdb", fetch, parts=("datex2_enbw", "datex2_ewe", "datex2_taubert"))
+        with tempfile.TemporaryDirectory() as directory:
+            run.run_pipeline(
+                Path(directory) / "out",
+                Path(directory) / "work",
+                now=NOW,
+                units_per_euro=UNITS_PER_EURO,
+                main_adapters=(adapter,),
+                sfoe_adapter=None,
+            )
+        reason = "1 of 3 parts: first result; source failed: datex2_ewe, datex2_taubert"
+        self.assertRegex(
+            self.collected.table(), rf"\| ocpdb \| partial \| 0:00:0\d \| 1 \| 1 \| {reason} \|"
+        )
+        self.assertIn("1 of 2 sources read", self.collected.title())
+        self.assertTrue(any("[ocpdb] 1 of 3 parts read in" in line for line in self.collected.lines))
+
     def test_downloads_count_for_the_source_of_their_thread(self):
         thread = threading.Thread(target=lambda: self.log("download", "1.00 MB"), name="ndw")
         thread.start()

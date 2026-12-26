@@ -15,6 +15,10 @@ A kept source is not read: its last good result is used. So the daily workflow c
 countries first, and Germany, which takes hours, in a second run. A source without a usable history
 is read after all if something of it is published, as keeping it would lose that.
 
+A source can consist of parts, each with a last good result of its own. If only some parts can be
+read, those are used, and the others are treated like a source that failed. Such a source is kept
+or read as a whole.
+
 A source can have a patient way of reading, which waits longer for a busy server, but not once all
 other sources of its dataset are read.
 """
@@ -63,8 +67,6 @@ SFOE_LICENCE = Licence(
 RATES_FILE = "history/eurofxref-daily.xml"
 """The exchange rates of a run, published for the next one."""
 MAX_RATES_AGE = timedelta(days=30)
-# In percent.
-_MAX_DROP = 30
 # Not __name__, which is "__main__" when the module is run.
 _LOG = logging.getLogger("ev_price_data.run")
 
@@ -218,12 +220,16 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
 """Every source key that may be published, with its required credit and licence."""
 
 
+type _Read = tuple[list[ChargingPoint] | Mapping[str, list[ChargingPoint] | Exception], datetime]
+"""The points and the time of their data. If the source has parts, the points of each part, or why it was not read."""
+
+
 @dataclass(frozen=True)
 class SourceAdapter:
     """One runnable source in the pipeline."""
 
     name: str
-    fetch: Callable[[Path, Counter[str], datetime], tuple[list[ChargingPoint], datetime]]
+    fetch: Callable[[Path, Counter[str], datetime], _Read]
     is_register: bool = False
     """Entries without a price from register sources are dropped within 100 m of a priced charger of the same speed."""
     sub_sources: frozenset[str] | None = None
@@ -232,10 +238,18 @@ class SourceAdapter:
     """Applies the source's own rules, as they are today, to points of an earlier run. Must be idempotent."""
     warn_about: str | None = None
     """Problems that contain this text are shown as a warning."""
-    fetch_patiently: (
-        Callable[[Path, Counter[str], datetime, threading.Event], tuple[list[ChargingPoint], datetime]] | None
-    ) = None
+    fetch_patiently: Callable[[Path, Counter[str], datetime, threading.Event], _Read] | None = None
     """Like `fetch`, but waits longer for a busy server, until the event is set."""
+    parts: tuple[str, ...] = ()
+    """Sub-sources with a last good result of their own each, the preferred one first. No others are published."""
+
+    def units(self) -> tuple["SourceAdapter", ...]:
+        """What has a history of its own: each part, under the name `source/part`, or else the source."""
+        if not self.parts:
+            return (self,)
+        return tuple(
+            replace(self, name=f"{self.name}/{part}", sub_sources=frozenset({part}), parts=()) for part in self.parts
+        )
 
 
 def _fetch_france(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -248,9 +262,17 @@ def _fetch_netherlands(directory: Path, problems: Counter[str], now: datetime) -
     return list(netherlands.read_points(locations_file, tariffs_file, problems)), now
 
 
-def _fetch_germany(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
+def _fetch_germany(directory: Path, problems: Counter[str], now: datetime) -> _Read:
     tariffs_pages, association_pages, location_pages = germany.download_files(directory)
-    return list(germany.read_points(tariffs_pages, association_pages, location_pages, problems)), now
+    parts: dict[str, list[ChargingPoint] | Exception] = {}
+    for part, pages in location_pages.items():
+        try:
+            if isinstance(pages, Exception):
+                raise pages
+            parts[part] = list(germany.read_points(tariffs_pages, association_pages, {part: pages}, problems))
+        except Exception as error:  # One part failing must never affect another one.
+            parts[part] = error
+    return parts, now
 
 
 def _fetch_belgium(directory: Path, problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -277,9 +299,9 @@ MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     SourceAdapter(
         "ocpdb",
         _fetch_germany,
-        sub_sources=frozenset(germany.ENABLED_SUB_SOURCES),
         current_rules=germany.with_current_rules,
         warn_about=germany.DIFFERS_FROM_CONFIRMED,
+        parts=germany.ENABLED_SUB_SOURCES,
     ),
     SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
     SourceAdapter("osm", _fetch_italy, is_register=True, fetch_patiently=_fetch_italy),
@@ -294,15 +316,16 @@ class RunSummary:
     accepted_loss: int
     sfoe_accepted_loss: int
     source_reasons: dict[str, str]
+    """By source, or by `source/part` if the source has parts."""
     source_warnings: list[str]
     """About sources that are missing, reused or expired, prices to check again, and old exchange rates."""
     missing_sources: list[str] = field(default_factory=list)
-    """Sources of the main dataset of which nothing is published."""
+    """Sources of the main dataset, or their parts, of which nothing is published."""
 
 
 @dataclass
 class _PreviousState:
-    """What the previous run published of one dataset."""
+    """What the previous run published of one dataset. A part of a source counts as a source."""
 
     index: Mapping[str, Any] | None = None
     index_error: PreviousStateError | None = None
@@ -319,8 +342,10 @@ class _Fetched:
     """What reading one source gave."""
 
     problems: Counter[str] = field(default_factory=Counter)
-    result: Result | None = None
-    failure: str = ""
+    results: dict[str, Result] = field(default_factory=dict)
+    """By source, or by `source/part` if the source has parts."""
+    failures: dict[str, str] = field(default_factory=dict)
+    """In the same way, why there is no result."""
 
 
 @dataclass(frozen=True)
@@ -331,7 +356,7 @@ class _Built:
     expired: bool
     """A source was too old, so its prices were left out."""
     missing: list[str]
-    """Sources without any result to publish."""
+    """Sources, or their parts, without any result to publish."""
 
 
 def run_pipeline(
@@ -557,7 +582,7 @@ def _load_previous_state(
         else:
             raise
 
-    for adapter in adapters:
+    for adapter in (unit for source in adapters for unit in source.units()):
         try:
             path = _previous_file(previous_dir, previous_url, f"history/{adapter.name}.json.gz", cache_dir)
             loaded = history.load(path) if path is not None else None
@@ -602,19 +627,22 @@ def _kept_sources(
     """Those named in `keep` that can do without being read.
 
     That takes a history, or that nothing of the source is published. If the published state cannot
-    be downloaded, the source is read, as only a new result can be published then.
+    be downloaded, the source is read, as only a new result can be published then. All parts of a
+    source are read if one of them cannot do without.
     """
     kept: set[str] = set()
     for adapter in adapters:
         name = adapter.name
         if name not in keep:
             continue
-        log = _source_log(name)
-        listed = _listed_counts(previous.index, name, _publishable(adapter, descriptions))
-        if previous.index_error or name in previous.errors or (name not in previous.histories and listed):
-            log.info("not kept, there is no usable history of what is published, so it is read")
-        else:
-            log.info("not read, its last result is kept", extra={"state": "kept"})
+        unusable = False
+        for unit in adapter.units():
+            listed = _listed_counts(previous.index, unit.name, _publishable(unit, descriptions))
+            if previous.index_error or unit.name in previous.errors or (unit.name not in previous.histories and listed):
+                unusable = True
+                _source_log(unit.name).info("not kept, there is no usable history of what is published, so it is read")
+        if not unusable:
+            _source_log(name).info("not read, its last result is kept", extra={"state": "kept"})
             kept.add(name)
     return kept
 
@@ -635,30 +663,46 @@ def _fetch_source(
     log.info("reading started", extra={"state": "running"})
     started = time.monotonic()
     fetched = _Fetched()
+    data_time = now
+    read: dict[str, Iterable[ChargingPoint] | Exception]
     try:
         if others_done is None:
-            raw_points, data_time = adapter.fetch(directory, fetched.problems, now)
+            raw, data_time = adapter.fetch(directory, fetched.problems, now)
         else:
             assert adapter.fetch_patiently is not None
-            raw_points, data_time = adapter.fetch_patiently(directory, fetched.problems, now, others_done)
-        filtered = list(without_tesla(raw_points, fetched.problems))
-        counts = _count_source(filtered, now, units_per_euro)
-        fetched.result = Result(tuple(filtered), data_time, now, counts)
+            raw, data_time = adapter.fetch_patiently(directory, fetched.problems, now, others_done)
+        read = {f"{adapter.name}/{part}": raw[part] for part in adapter.parts} if adapter.parts else {adapter.name: raw}
     except Exception as error:  # One source failing must never affect another source.
-        fetched.failure = f"{type(error).__name__}: {error}"
-        seconds = time.monotonic() - started
-        log.info(
-            "failed after %.1f s: %s", seconds, fetched.failure, extra={"state": "failed", "seconds": seconds}
-        )
-    else:
-        seconds = time.monotonic() - started
-        log.info(
-            "read in %.1f s: %d points, %d with a price",
-            seconds,
-            len(filtered),
-            counts.priced_points,
-            extra={"state": "done", "seconds": seconds, "points": len(filtered), "priced": counts.priced_points},
-        )
+        read = {unit.name: error for unit in adapter.units()}
+    for name, points in read.items():
+        try:
+            if isinstance(points, Exception):
+                raise points
+            filtered = tuple(without_tesla(points, fetched.problems))
+            fetched.results[name] = Result(filtered, data_time, now, _count_source(filtered, now, units_per_euro))
+        except Exception as error:  # Nor must one part affect another part.
+            fetched.failures[name] = f"{type(error).__name__}: {error}"
+
+    seconds = time.monotonic() - started
+    if not fetched.results:
+        failure = "; ".join(dict.fromkeys(fetched.failures.values()))
+        log.info("failed after %.1f s: %s", seconds, failure, extra={"state": "failed", "seconds": seconds})
+        return fetched
+    count = sum(len(result.points) for result in fetched.results.values())
+    priced = sum(result.counts.priced_points for result in fetched.results.values())
+    log.info(
+        "%s in %.1f s: %d points, %d with a price",
+        f"{len(fetched.results)} of {len(read)} parts read" if fetched.failures else "read",
+        seconds,
+        count,
+        priced,
+        extra={
+            "state": "partial" if fetched.failures else "done",
+            "seconds": seconds,
+            "points": count,
+            "priced": priced,
+        },
+    )
     return fetched
 
 
@@ -745,80 +789,97 @@ def _build_dataset(
         kept = future is None
         fetched = _Fetched() if future is None else future.result()
         log = _source_log(adapter.name)
-        problems, new_result, failure = fetched.problems, fetched.result, fetched.failure
-        previous_history = previous.histories.get(adapter.name)
-        state_error = previous.errors.get(adapter.name) or previous.index_error
-        for problem, count in sorted(problems.items()):
+        for problem, count in sorted(fetched.problems.items()):
             log.info("%s: %d", problem, count)
         if adapter.warn_about is not None:
             # One warning for all, because GitHub shows only the first ten of a step.
-            to_check = [f"{problem}: {count}" for problem, count in sorted(problems.items()) if adapter.warn_about in problem]
+            to_check = [
+                f"{problem}: {count}"
+                for problem, count in sorted(fetched.problems.items())
+                if adapter.warn_about in problem
+            ]
             if to_check:
                 warnings.append(f"{adapter.name}: published without price, {'; '.join(to_check)}")
 
         drop_ok = "all" in accept_drop or adapter.name in accept_drop
-        usable = new_result is not None and bool(new_result.points) and bool(new_result.counts.sites)
-        if state_error is not None:
-            if not usable:
-                raise state_error
-            warnings.append(f"{adapter.name}: new result published without comparison, {state_error}")
-        if previous_history is None:
-            listed = _listed_counts(previous.index, adapter.name, _publishable(adapter, descriptions))
-            if listed is not None:
-                lower = not usable or any(
-                    value * 100 < before * (100 - _MAX_DROP)
-                    for value, before in zip((len(new_result.points), new_result.counts.priced_points), listed)
-                )
-                unusable = previous.unusable.get(adapter.name)
-                problem = (
-                    f"{adapter.name} is published, but its history is"
-                    f" {'missing' if unusable is None else f'unusable ({unusable})'}"
-                )
-                if lower and not drop_ok:
-                    raise (_OptionalStateError if optional else PreviousStateError)(
-                        f"{problem} and there is no new result that could replace it."
-                        f" To publish anyway, accept a drop of {adapter.name}."
+        tolerated_loss = history.SMALL_LOSS if adapter.parts else 0
+        details: dict[str, str] = {}
+        # Also one warning for all parts with the same problem.
+        to_warn: dict[str, list[str]] = {}
+        for unit in adapter.units():
+            log = _source_log(unit.name)
+            new_result, failure = fetched.results.get(unit.name), fetched.failures.get(unit.name)
+            previous_history = previous.histories.get(unit.name)
+            state_error = previous.errors.get(unit.name) or previous.index_error
+            usable = new_result is not None and bool(new_result.points) and bool(new_result.counts.sites)
+            if state_error is not None:
+                if not usable:
+                    raise state_error
+                warnings.append(f"{unit.name}: new result published without comparison, {state_error}")
+            if previous_history is None:
+                listed = _listed_counts(previous.index, unit.name, _publishable(unit, descriptions))
+                if listed is not None:
+                    # The index states points instead of sites.
+                    lower = not usable or history.is_dropped(
+                        Counts(len(new_result.points), new_result.counts.priced_points), Counts(*listed), tolerated_loss
                     )
-                if lower:
-                    # The index states no sites per source. A source has at most as many sites as points.
-                    accepted_loss += max(listed[0] - (new_result.counts.sites if usable else 0), 0)
-                warnings.append(problem)
+                    unusable = previous.unusable.get(unit.name)
+                    problem = (
+                        f"{unit.name} is published, but its history is"
+                        f" {'missing' if unusable is None else f'unusable ({unusable})'}"
+                    )
+                    if lower and not drop_ok:
+                        raise (_OptionalStateError if optional else PreviousStateError)(
+                            f"{problem} and there is no new result that could replace it."
+                            f" To publish anyway, accept a drop of {adapter.name}."
+                        )
+                    if lower:
+                        # The index states no sites per source. A source has at most as many sites as points.
+                        accepted_loss += max(listed[0] - (new_result.counts.sites if usable else 0), 0)
+                    warnings.append(problem)
 
-        choice = history.choose(new_result, previous_history, now, accept_drop=drop_ok)
-        if kept:
-            # Chosen like after a failure, so the history is saved unchanged, but nothing has failed.
-            choice = replace(choice, reason=Reason.KEPT)
-        source_reasons[adapter.name] = str(choice.reason)
-        detail = f"{choice.reason} ({failure})" if failure else str(choice.reason)
-        log.info(
-            "%s (points=%d, expired=%s, sites_lost=%d)",
-            choice.reason,
-            len(choice.points),
-            choice.expired,
-            choice.sites_lost,
-            extra={"reason": detail},
-        )
-        if not choice.points:
-            missing.append(adapter.name)
+            choice = history.choose(
+                new_result, previous_history, now, accept_drop=drop_ok, tolerated_loss=tolerated_loss
+            )
             if kept:
-                log.info("not in the dataset, there is no earlier result to keep")
-            else:
-                warnings.append(f"{adapter.name}: not in the dataset, {detail}")
-        elif choice.reason not in (Reason.NEW, Reason.FIRST) and (not kept or choice.expired):
-            if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED, Reason.KEPT):
-                detail += f", using the result of {choice.data_time:%Y-%m-%d}"
-            if choice.expired:
-                detail += ", which has expired and is published without prices"
-            warnings.append(f"{adapter.name}: {detail}")
-        if choice.history is not None:
-            histories_to_save.append((adapter.name, choice.history))
-        if choice.data_time is not None:
-            source_times[adapter.name] = choice.data_time
-        accepted_loss += choice.sites_lost
-        expired = expired or choice.expired
-        all_points.extend(choice.points)
-        if adapter.is_register:
-            register_sources.add(adapter.name)
+                # Chosen like after a failure, so the history is saved unchanged, but nothing has failed.
+                choice = replace(choice, reason=Reason.KEPT)
+            source_reasons[unit.name] = str(choice.reason)
+            detail = f"{choice.reason} ({failure})" if failure else str(choice.reason)
+            details[unit.name] = detail
+            log.info(
+                "%s (points=%d, expired=%s, sites_lost=%d)",
+                choice.reason,
+                len(choice.points),
+                choice.expired,
+                choice.sites_lost,
+                extra={"reason": detail},
+            )
+            if not choice.points:
+                missing.append(unit.name)
+                if kept:
+                    log.info("not in the dataset, there is no earlier result to keep")
+                else:
+                    to_warn.setdefault(f"not in the dataset, {detail}", []).append(unit.name)
+            elif choice.reason not in (Reason.NEW, Reason.FIRST) and (not kept or choice.expired):
+                if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED, Reason.KEPT):
+                    detail += f", using the result of {choice.data_time:%Y-%m-%d}"
+                if choice.expired:
+                    detail += ", which has expired and is published without prices"
+                to_warn.setdefault(detail, []).append(unit.name)
+            if choice.history is not None:
+                histories_to_save.append((unit.name, choice.history))
+            if choice.data_time is not None:
+                source_times[unit.name] = choice.data_time
+            accepted_loss += choice.sites_lost
+            expired = expired or choice.expired
+            all_points.extend(choice.points)
+            if unit.is_register:
+                register_sources.add(unit.name)
+        warnings += [f"{', '.join(names)}: {problem}" for problem, names in to_warn.items()]
+        if adapter.parts:
+            reason = _reason_of_parts(details, source_reasons)
+            _source_log(adapter.name).info("%s", reason, extra={"reason": reason})
 
     with _stage(f"{prefix}combining"):
         combined_problems: Counter[str] = Counter()
@@ -842,17 +903,32 @@ def _build_dataset(
     return _Built(accepted_loss, expired, missing)
 
 
+def _reason_of_parts(details: Mapping[str, str], reasons: Mapping[str, str]) -> str:
+    """One text for the reasons of all parts of a source. Names the parts that did not give the result used."""
+    if len(set(details.values())) == 1:
+        return next(iter(details.values()))
+    good: Counter[str] = Counter()
+    others: dict[str, list[str]] = {}
+    for name in details:
+        if (reason := reasons[name]) in (Reason.NEW, Reason.FIRST):
+            good[reason] += 1
+        else:
+            others.setdefault(reason, []).append(name.partition("/")[2])
+    texts = [f"{count} of {len(details)} parts: {reason}" for reason, count in good.items()]
+    return "; ".join(texts + [f"{reason}: {', '.join(names)}" for reason, names in others.items()])
+
+
 def _listed_counts(
     index: Mapping[str, Any] | None, source_name: str, publishable: Callable[[str, str], bool]
 ) -> tuple[int, int] | None:
-    """Points and priced points that the published index states for a source, None if it is not in it."""
+    """Points and priced points that the published index states for a source or `source/part`, None if it is not in it."""
     sources = index.get("sources") if index is not None else None
     if not isinstance(sources, dict):
         return None
     records = []
     for key, record in sources.items():
         source, _, part = key.partition("/")
-        if source == source_name and publishable(source, part) and isinstance(record, dict):
+        if source_name in (source, key) and publishable(source, part) and isinstance(record, dict):
             records.append(record)
     if not records:
         return None
@@ -1049,8 +1125,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             # For later steps of the workflow.
             with open(outputs, "a", encoding="utf-8") as file:
                 file.write(f"missing_sources={' '.join(summary.missing_sources)}\n")
-                # Without any, the workflow needs no second build.
-                kept = (name for name, reason in summary.source_reasons.items() if reason == Reason.KEPT)
+                # Without any, the workflow needs no second build. All parts of a source are kept together.
+                kept = dict.fromkeys(
+                    name.partition("/")[0] for name, reason in summary.source_reasons.items() if reason == Reason.KEPT
+                )
                 file.write(f"kept_sources={' '.join(kept)}\n")
                 # Also those whose history stands in. The second build reads Italy again if it is one.
                 failed = (name for name, reason in summary.source_reasons.items() if reason == Reason.FAILED)

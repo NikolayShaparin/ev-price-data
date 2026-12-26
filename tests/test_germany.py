@@ -910,7 +910,7 @@ class GermanyTest(unittest.TestCase):
         self.assertEqual(len(associations), 1)
         self.assertEqual(len(locations["datex2_enbw"]), 1)
         self.assertEqual(sleeps[0], 120.0)
-        self.assertEqual(sleeps[1:], [60, 60, 60, 60])
+        self.assertEqual(sleeps[1:], [60, 60, 60])
         self.assertIn("source_uid=datex2_enbw", calls[-1])
 
     def rate_limited(
@@ -988,21 +988,107 @@ class GermanyTest(unittest.TestCase):
     def refused(self, headers: dict[str, str] | None = None, body: bytes = b"", status: int = 429) -> HTTPError:
         return HTTPError("url", status, "Refused", headers or {}, io.BytesIO(body))  # type: ignore[arg-type]
 
+    def download_parts(self, answer: Any, seconds_per_request: float = 1) -> tuple[Any, list[str], str]:
+        """Downloads three sub-sources of two pages each. Returns the result, the requests and the log.
+
+        `answer` gets the sub-source, or the endpoint if there is none, and the offset. It returns None for
+        the usual answer.
+        """
+        requests: list[str] = []
+        now = 0.0
+
+        def sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        def fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:
+            nonlocal now
+            now += seconds_per_request
+            path, _, query = request.full_url.removeprefix(germany.BASE_URL + "/").partition("?")
+            values = dict(pair.split("=") for pair in query.split("&"))
+            name, offset = values.get("source_uid", path), int(values["offset"])
+            requests.append(f"{name} {offset}")
+            special = answer(name, offset)
+            if isinstance(special, BaseException):
+                raise special
+            body = {"items": [{}] * 1000, "total_count": 1500, "next_offset": 1000}
+            if offset:
+                body = {"items": [{}] * 500, "total_count": 1500}
+            return _FakeResponse(json.dumps(special or body).encode())
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(germany, "urlopen", side_effect=fake_urlopen),
+            self.assertLogs("ev_price_data.ocpdb") as logs,
+        ):
+            _, _, locations = download_files(
+                Path(directory), sub_sources=("a", "b", "c"), sleep=sleep, clock=lambda: now
+            )
+        return locations, requests, "\n".join(record.getMessage() for record in logs.records)
+
+    def test_complete_sub_sources_survive_the_end_of_the_time(self) -> None:
+        # Blocked from the second page of "b" on, until the time is over.
+        blocked = lambda name, offset: self.refused() if (name, offset) == ("b", 1000) else None
+        locations, requests, log = self.download_parts(blocked)
+        self.assertEqual(["a", "b", "c"], list(locations))
+        self.assertEqual(2, len(locations["a"]))
+        for name in ("b", "c"):
+            self.assertIsInstance(locations[name], germany.DownloadGivenUp)
+        self.assertNotIn("c 0", requests)
+        self.assertIn("complete: a; not complete: b (failed after 1 pages: ", log)
+        self.assertIn("not finished within 14400 s), c (not started)", log)
+        self.assertIn("download ended with a part of the sub-sources: 7 pages", log)
+
+    def test_sub_source_whose_last_page_arrives_at_the_end_of_the_time_is_complete(self) -> None:
+        # The time ends with the last page of "a", so there is none left for the pause before "b".
+        locations, requests, _ = self.download_parts(lambda *_: None, (germany.MAX_DOWNLOAD_SECONDS - 25) / 6)
+        self.assertEqual("a 1000", requests[-1])
+        self.assertEqual(2, len(locations["a"]))
+        self.assertIsInstance(locations["b"], germany.DownloadGivenUp)
+
+    def test_next_sub_source_is_read_after_one_that_failed(self) -> None:
+        for name, answer in (
+            ("missing", self.refused(status=404)),
+            ("server error", self.refused(status=503)),
+            ("unreadable", {"items": None}),
+            ("fewer items than stated", {"items": [{}], "total_count": 1500}),
+        ):
+            with self.subTest(name):
+                locations, _, log = self.download_parts(lambda n, o: answer if (n, o) == ("b", 1000) else None)
+                self.assertIsInstance(locations["b"], Exception)
+                self.assertEqual([2, 2], [len(locations[n]) for n in ("a", "c")])
+                self.assertRegex(log, r"complete: a, c; not complete: b \(failed after [12] pages: ")
+
+    def test_server_that_asks_for_a_long_pause_is_not_asked_for_the_next_sub_source(self) -> None:
+        refused = self.refused({"Retry-After": "3601"})
+        locations, requests, _ = self.download_parts(lambda name, _: refused if name == "b" else None)
+        self.assertEqual("b 0", requests[-1])
+        self.assertIsInstance(locations["c"], germany.DownloadGivenUp)
+
+    def test_nothing_is_used_without_all_tariffs_and_associations(self) -> None:
+        for endpoint in ("tariffs", "tariff-associations"):
+            for name, answer, error in (
+                ("refused", self.refused(status=404), DownloadError),
+                ("fewer items than stated", {"items": [{}], "total_count": 1500}, ValueError),
+            ):
+                with self.subTest(endpoint, answer=name), self.assertRaises(error):
+                    self.download_parts(lambda n, o: answer if (n, o) == (endpoint, 1000) else None)
+
     def test_page_pause_is_short(self) -> None:
-        self.assertEqual([5, 5], self.download([])[0])
+        self.assertEqual([5], self.download([])[0])
 
     def test_download_waits_longer_after_each_429(self) -> None:
         sleeps = self.download([self.refused() for _ in range(6)])[0]
-        self.assertEqual([60, 120, 300, 600, 1200, 1200, 5, 5], sleeps)
+        self.assertEqual([60, 120, 300, 600, 1200, 1200, 5], sleeps)
 
     def test_waits_start_again_at_the_next_page(self) -> None:
         more = _FakeResponse(page([{"id": "1"}], next_offset=1000).encode())
         sleeps = self.download([self.refused(), self.refused(), more, self.refused()])[0]
-        self.assertEqual([60, 120, 5, 60, 5, 5], sleeps)
+        self.assertEqual([60, 120, 5, 60, 5], sleeps)
 
     def test_short_retry_after_is_not_shorter_than_the_page_pause(self) -> None:
         sleeps = self.download([self.refused({"Retry-After": "0"}), self.refused({"Retry-After": "30"})])[0]
-        self.assertEqual([5, 30, 5, 5], sleeps)
+        self.assertEqual([5, 30, 5], sleeps)
 
     def test_reads_gzip_and_plain_answers(self) -> None:
         body = page([]).encode()
@@ -1024,7 +1110,7 @@ class GermanyTest(unittest.TestCase):
                 answer = _FakeResponse(broken)
                 answer.headers["Content-Encoding"] = "gzip"
                 sleeps, written, lines = self.download([answer])
-                self.assertEqual([5, 5, 5], sleeps)
+                self.assertEqual([5, 5], sleeps)
                 self.assertEqual([body, body], written)
                 self.assertIn("broken gzip answer", lines[0])
 

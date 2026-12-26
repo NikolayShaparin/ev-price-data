@@ -8,6 +8,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ev_price_data.history import (
+    SMALL_LOSS,
     Counts,
     Drop,
     History,
@@ -62,6 +63,22 @@ class ChooseTest(unittest.TestCase):
             with self.subTest(counts=counts):
                 choice = choose(result(NOW + DAY, counts, "B"), history, NOW + DAY)
                 self.assertEqual(Reason.NEW if accepted else Reason.DROPPED, choice.reason)
+
+    def test_small_loss_is_tolerated_whatever_the_size(self):
+        for old, new, accepted in (
+            (Counts(5, 5), Counts(3, 3), True),
+            (Counts(5, 5), Counts(1, 0), True),
+            (Counts(5, 5), Counts(0, 0), False),
+            (Counts(20, 20), Counts(10, 10), True),
+            (Counts(20, 20), Counts(9, 20), False),
+            (Counts(20, 20), Counts(20, 9), False),
+            (Counts(1000, 1000), Counts(700, 700), True),
+            (Counts(1000, 1000), Counts(699, 1000), False),
+        ):
+            with self.subTest(old=old, new=new):
+                before = History(result(counts=old))
+                choice = choose(result(NOW + DAY, new), before, NOW + DAY, tolerated_loss=SMALL_LOSS)
+                self.assertEqual(accepted, choice.reason is Reason.NEW)
 
     def test_old_result_is_used_for_14_days(self):
         history = History(result())
