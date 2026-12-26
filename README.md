@@ -37,7 +37,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 
 ## Order of the steps
 
-For each source, on its own, so that the failure of one does not affect another. The sources of a dataset are read (steps 1 to 3) at the same time, and steps 4 and 5 follow in the order of the sources:
+For each source, on its own, so that the failure of one does not affect another. The sources of a dataset are read (steps 1 to 3) at the same time, and steps 4 and 5 follow in the order of the sources. A source named with `--keep` is not read: steps 1 to 3 are left out, and step 4 takes its last good result.
 
 1. Read its points.
 2. `without_tesla`: decides by operator name, party, EVSE ID and source, never by the name of the site.
@@ -56,20 +56,35 @@ Then with the points of all sources, the preferred source first:
 
 The history files are published with the dataset, and `check_dataset` is told their paths. A source without a usable new result keeps its last good one with its data time. After 14 days its chargers stay, without prices. The rules, also for a source that has become smaller for good, are described in `history.py`.
 
+## Two publications a day
+
+Reading Germany can take hours, all other sources take a few minutes. So one run of the daily workflow usually builds and publishes twice:
+
+1. `--keep ocpdb`: all other countries are read and published. Germany keeps the data of its last good run, with its data time. On the first run there is none, so the map shows no German chargers until the second publication.
+2. `--keep qualicharge,ndw,charging_export,osm,sfoe`: only Germany is read. Everything else is taken from the first publication, which this build reads with `--previous-dir`.
+
+`--keep` takes a comma-separated list of source names. A kept source is not downloaded. Its history is used and saved unchanged, its prices expire after 14 days as usual, and the log calls it `kept`. A name that `--sources` leaves out is ignored. A kept source without a history is not in the dataset. It gives no warning, but counts as missing.
+
+A source is read despite `--keep` if the published index lists it and there is no usable history of it, for example after a change of the fields of the model. Then the rules of the published state apply to it as to any other source. In the daily workflow that happens to Germany: the first build reads it, so the other countries wait for it, and there is no second build. The workflow learns this from the output `kept_sources` of the first build.
+
+If the first publication left Switzerland out because its new result did not pass the checks, the second one contains the Swiss data of the last good run, if there is one.
+
+If the first build or its publication fails, there is no second one. If the second fails, the first publication stays. The trigger counts the first publication as today's data, so it does not start such a run again.
+
 ## The published state
 
-Each run reads `index.json` and the histories of the run before from the published files, before it reads any source. Points of a part that is no longer enabled are removed from a history, and the German rules for positions and prices are applied to it again. So a withdrawn price does not return with an old result, and a stricter rule does not count as a drop of the source.
+Each build reads `index.json` and the histories of the build before, before it reads any source. The first build of a run reads them from the published files, the second from the output of the first. Points of a part that is no longer enabled are removed from a history, and the German rules for positions and prices are applied to it again. So a withdrawn price does not return with an old result, and a stricter rule does not count as a drop of the source.
 
 - A file that does not exist (status 404) means that there is none. Any other failure to download it ends the run, and the published version stays.
 - If the index lists a source whose history is missing or unusable, the run goes on only with a new result of that source that is at most 30% below what the index states. To publish anyway, accept a drop of the source (`accept_drop` of the workflow, `--accept-drop` of the runner). All points that the index states for it can then be lost.
 - The Swiss dataset in `sfoe/` never ends the run for the other one. If it cannot be built or fails its checks, it is left out with a warning, and its history is kept if there is a usable one. A damaged index of it is ignored. Only if the download of its published state fails, other than with status 404, and there is also no new Swiss result does the run end, as going on would lose that state.
 - If today's exchange rates cannot be loaded, those published by an earlier run are used, if they are at most 30 days old. They only decide whether a price is plausible.
 
-Every source that is missing, reused or expired is shown as a warning of the workflow run, and so are German prices that differ from the confirmed ones. If a source other than the Swiss one is missing, the rest is published, and the last step then fails and names it. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany pauses 5 seconds between pages. After a block (status 429) it waits as long as the server says. If the server does not say, it waits 1, 2, 5, 10 and then 20 minutes for blocks in a row. The download gives up after 4 hours, or if the server asks for a pause of more than an hour, and the history of Germany is then used.
+Every source that is missing, reused or expired is shown as a warning of the workflow run, and so are German prices that differ from the confirmed ones. A kept source gives a warning only if it has expired. If a source other than the Swiss one is missing, the rest is published, and the last step, after the last publication, then fails and names it. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany pauses 5 seconds between pages. After a block (status 429) it waits as long as the server says. If the server does not say, it waits 1, 2, 5, 10 and then 20 minutes for blocks in a row. The download gives up after 4 hours, or if the server asks for a pause of more than an hour, and the history of Germany is then used.
 
 ## Checking a running build
 
-GitHub does not show the log of a running job through `gh`. The build therefore writes its progress to a check run named `Dataset progress`. It updates it at most every 30 seconds, and at least every 2 minutes.
+GitHub does not show the log of a running job through `gh`. Each of the two builds therefore writes its progress to a check run of its own, both named `Dataset progress`. The title names the kept sources: `kept: ocpdb` is the first build, the second keeps all others. A first build that reads Germany names none. A build updates its check run at most every 30 seconds, and at least every 2 minutes.
 
 Find the run:
 
@@ -77,11 +92,11 @@ Find the run:
 gh run list --workflow daily.yml --limit 5
 ```
 
-Read its progress. Replace `RUN_ID` with the ID from the list:
+Read the progress of the current build. Replace `RUN_ID` with the ID from the list:
 
 ```sh
 sha=$(gh run view RUN_ID --json headSha --jq .headSha)
-gh api "repos/{owner}/{repo}/commits/$sha/check-runs?check_name=Dataset%20progress&filter=all&per_page=100" --jq '.check_runs[] | select(.external_id == "RUN_ID") | .output.title, .output.summary'
+gh api "repos/{owner}/{repo}/commits/$sha/check-runs?check_name=Dataset%20progress&filter=all&per_page=100" --jq '[.check_runs[] | select(.external_id == "RUN_ID")] | max_by(.id) | if . == null then "No check run yet" else .output.title, .output.summary end'
 ```
 
 In PowerShell 7, set the variable in this way, and then use the same `gh api` command:
@@ -92,7 +107,7 @@ $sha = gh run view RUN_ID --json headSha --jq .headSha
 
 The text starts with the time of the last update. If that time is more than a few minutes old and the check run is not completed, the run hangs, or the updates fail. The log says so once if they fail.
 
-After the run has ended, read the whole log. The summary table is also on the page of the run.
+After the run has ended, read the whole log. The summary tables of both builds are also on the page of the run.
 
 ```sh
 gh run view RUN_ID --log

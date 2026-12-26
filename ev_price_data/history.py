@@ -82,6 +82,8 @@ class Reason(StrEnum):
     FAILED = "source failed"
     EMPTY = "new result is empty"
     DROPPED = "new result is more than 30% lower"
+    KEPT = "kept"
+    """The source was not read on purpose."""
 
 
 @dataclass(frozen=True)

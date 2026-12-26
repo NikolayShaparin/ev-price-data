@@ -131,6 +131,26 @@ class ProgressTest(unittest.TestCase):
         self.assertNotIn("waiting", table)
         self.assertIn("waiting \\| long", self.collected.table(live=True))
 
+    def test_kept_source_is_not_waiting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run.run_pipeline(
+                Path(directory) / "out",
+                Path(directory) / "work",
+                now=NOW,
+                units_per_euro=UNITS_PER_EURO,
+                main_adapters=(
+                    run.SourceAdapter("ndw", lambda *_: ([point(tariff("0.49"), source="ndw")], NOW)),
+                    run.SourceAdapter("ocpdb", lambda *_: self.fail("read")),
+                ),
+                sfoe_adapter=None,
+                keep=("ocpdb",),
+            )
+        table = self.collected.table()
+        self.assertIn("| ocpdb | kept | - | - | - | kept |", table)
+        self.assertNotIn("waiting", table)
+        self.assertRegex(self.collected.title(), r"^1 of 1 sources read, .*, kept: ocpdb$")
+        self.assertRegex(self.collected.title("success"), r"^success after .*, kept: ocpdb$")
+
     def test_no_log_line_holds_a_workflow_command(self):
         self.log("ndw", "name ##[error]made up\r\n::error::more")
         [line] = self.collected.lines

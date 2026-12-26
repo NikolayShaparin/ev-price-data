@@ -11,6 +11,9 @@ It is read before the sources, so that such a run ends early. The Swiss dataset 
 cannot be built or does not pass its checks, only it is left out.
 
 The sources of a dataset are read at the same time, and their results are processed in their order.
+A kept source is not read: its last good result is used. So the daily workflow can publish all other
+countries first, and Germany, which takes hours, in a second run. A source without a usable history
+is read after all if something of it is published, as keeping it would lose that.
 """
 
 import argparse
@@ -334,8 +337,13 @@ def run_pipeline(
     previous_dir: Path | None = None,
     previous_url: str | None = None,
     accept_drop: Collection[str] = (),
+    keep: Collection[str] = (),
 ) -> RunSummary:
-    """Runs the complete daily build into `output` (which must be empty or not exist yet)."""
+    """Runs the complete daily build into `output` (which must be empty or not exist yet).
+
+    The sources named in `keep` are not read, their last good result is used. One of which the
+    published state lists something, but has no usable history, is read all the same.
+    """
     run_time = now or datetime.now(UTC)
     if run_time.tzinfo is None:
         raise ValueError(f"Time without time zone: {run_time}")
@@ -374,6 +382,11 @@ def run_pipeline(
         except Exception as error:  # The separate dataset must never block the main one.
             sfoe_failure = error
 
+    # Before any source is read, and at once, so that the progress does not show a kept one as waiting.
+    kept = _kept_sources(main_adapters, keep, main_state, descriptions)
+    if sfoe_adapter is not None and sfoe_state is not None:
+        kept |= _kept_sources((sfoe_adapter,), keep, sfoe_state, descriptions)
+
     source_reasons: dict[str, str] = {}
     main = _build_dataset(
         output=output,
@@ -386,6 +399,7 @@ def run_pipeline(
         previous=main_state,
         optional=False,
         accept_drop=accept_drop,
+        keep=kept,
         source_reasons=source_reasons,
         warnings=warnings,
     )
@@ -413,6 +427,7 @@ def run_pipeline(
                     previous=sfoe_state,
                     optional=True,
                     accept_drop=accept_drop,
+                    keep=kept,
                     source_reasons=source_reasons,
                     warnings=warnings,
                 )
@@ -565,6 +580,32 @@ def _load_previous_state(
     return state
 
 
+def _kept_sources(
+    adapters: Sequence[SourceAdapter],
+    keep: Collection[str],
+    previous: _PreviousState,
+    descriptions: Mapping[str, SourceDescription],
+) -> set[str]:
+    """Those named in `keep` that can do without being read.
+
+    That takes a history, or that nothing of the source is published. If the published state cannot
+    be downloaded, the source is read, as only a new result can be published then.
+    """
+    kept: set[str] = set()
+    for adapter in adapters:
+        name = adapter.name
+        if name not in keep:
+            continue
+        log = _source_log(name)
+        listed = _listed_counts(previous.index, name, _publishable(adapter, descriptions))
+        if previous.index_error or name in previous.errors or (name not in previous.histories and listed):
+            log.info("not kept, there is no usable history of what is published, so it is read")
+        else:
+            log.info("not read, its last result is kept", extra={"state": "kept"})
+            kept.add(name)
+    return kept
+
+
 def _fetch_source(
     adapter: SourceAdapter, directory: Path, now: datetime, units_per_euro: Mapping[str, Decimal]
 ) -> _Fetched:
@@ -623,6 +664,7 @@ def _build_dataset(
     previous: _PreviousState,
     optional: bool,
     accept_drop: Collection[str],
+    keep: Collection[str],
     source_reasons: dict[str, str],
     warnings: list[str],
 ) -> _Built:
@@ -647,11 +689,12 @@ def _build_dataset(
     # Reading is mostly waiting for servers, so all sources are read at the same time. The results are
     # processed in the order of the adapters, so that the output does not depend on which ends first.
     futures = [
-        _in_background(_fetch_source, adapter, directory, now, limits.units_per_euro)
+        None if adapter.name in keep else _in_background(_fetch_source, adapter, directory, now, limits.units_per_euro)
         for adapter, directory in zip(adapters, directories)
     ]
     for adapter, future in zip(adapters, futures):
-        fetched = future.result()
+        kept = future is None
+        fetched = _Fetched() if future is None else future.result()
         log = _source_log(adapter.name)
         problems, new_result, failure = fetched.problems, fetched.result, fetched.failure
         previous_history = previous.histories.get(adapter.name)
@@ -693,6 +736,9 @@ def _build_dataset(
                 warnings.append(problem)
 
         choice = history.choose(new_result, previous_history, now, accept_drop=drop_ok)
+        if kept:
+            # Chosen like after a failure, so the history is saved unchanged, but nothing has failed.
+            choice = replace(choice, reason=Reason.KEPT)
         source_reasons[adapter.name] = str(choice.reason)
         detail = f"{choice.reason} ({failure})" if failure else str(choice.reason)
         log.info(
@@ -705,9 +751,12 @@ def _build_dataset(
         )
         if not choice.points:
             missing.append(adapter.name)
-            warnings.append(f"{adapter.name}: not in the dataset, {detail}")
-        elif choice.reason not in (Reason.NEW, Reason.FIRST):
-            if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED):
+            if kept:
+                log.info("not in the dataset, there is no earlier result to keep")
+            else:
+                warnings.append(f"{adapter.name}: not in the dataset, {detail}")
+        elif choice.reason not in (Reason.NEW, Reason.FIRST) and (not kept or choice.expired):
+            if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED, Reason.KEPT):
                 detail += f", using the result of {choice.data_time:%Y-%m-%d}"
             if choice.expired:
                 detail += ", which has expired and is published without prices"
@@ -843,7 +892,7 @@ def _load_previous_index(
     return index
 
 
-def _parse_accept_drop(raw: str) -> set[str]:
+def _parse_names(raw: str) -> set[str]:
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
@@ -869,6 +918,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional comma-separated subset of source names to run.",
     )
     parser.add_argument(
+        "--keep",
+        default="",
+        help="Comma-separated source names that are not read; their last good result is used."
+        " A name that --sources leaves out is ignored.",
+    )
+    parser.add_argument(
         "--progress-check",
         action="store_true",
         help=f"Publish the progress as the check run '{progress.CHECK_NAME}' of a GitHub Actions run.",
@@ -878,15 +933,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     names = [a.name for a in (*MAIN_ADAPTERS, SFOE_ADAPTER)]
     for option, value, allowed in (
         ("--sources", args.sources, names),
+        ("--keep", args.keep, names),
         ("--accept-drop", args.accept_drop, ["all", *names]),
     ):
-        if unknown := _parse_accept_drop(value) - set(allowed):
+        if unknown := _parse_names(value) - set(allowed):
             parser.error(f"{option}: unknown {', '.join(sorted(unknown))}; valid are {', '.join(allowed)}")
 
-    selected = _parse_accept_drop(args.sources)
+    selected = _parse_names(args.sources)
     main_adapters = tuple(a for a in MAIN_ADAPTERS if not selected or a.name in selected)
     sfoe_adapter = SFOE_ADAPTER if not selected or SFOE_ADAPTER.name in selected else None
-    accept_drop = _parse_accept_drop(args.accept_drop)
+    accept_drop = _parse_names(args.accept_drop)
 
     selected_names = [a.name for a in (*main_adapters, sfoe_adapter) if a is not None]
     collected = progress.Progress(selected_names)
@@ -909,6 +965,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             previous_dir=args.previous_dir,
             previous_url=args.previous_url,
             accept_drop=accept_drop,
+            keep=_parse_names(args.keep),
         )
 
     def publish() -> int:
@@ -933,9 +990,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             for problem in (*summary.sfoe_report.warnings, *summary.sfoe_report.errors):
                 print(_annotation("warning", f"sfoe: {problem}"))
         if (outputs := os.environ.get("GITHUB_OUTPUT")) and not summary.report.errors:
-            # For the last step of the workflow, which reports them after the publication.
+            # For later steps of the workflow.
             with open(outputs, "a", encoding="utf-8") as file:
                 file.write(f"missing_sources={' '.join(summary.missing_sources)}\n")
+                # Without any, the workflow needs no second build.
+                kept = (name for name, reason in summary.source_reasons.items() if reason == Reason.KEPT)
+                file.write(f"kept_sources={' '.join(kept)}\n")
 
         return 1 if summary.report.errors else 0
 

@@ -29,7 +29,7 @@ jobs:
     timeout-minutes: 330
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      url: ${{ steps.deployment.outputs.page_url || steps.first_deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -42,8 +42,11 @@ jobs:
       - name: Run unit tests
         run: python -B -m unittest
 
-      - name: Build and validate dataset
-        id: build
+      # Germany can take hours, so all other countries are published first, with the German data of the
+      # last run. The second build then reads Germany and keeps everything else. The first one reads
+      # Germany as well if its history is unusable, and then there is no second one.
+      - name: Build and validate the first publication
+        id: first_build
         env:
           ACCEPT_DROP: ${{ inputs.accept_drop }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -52,38 +55,79 @@ jobs:
           # The name of the host is in lower case, the path is not changed.
           owner="${GITHUB_REPOSITORY%%/*}"
           PAGES_URL="https://${owner,,}.github.io/${GITHUB_REPOSITORY#*/}"
-          args=(--output public --previous-url "$PAGES_URL" --progress-check)
+          args=(--output public-first --keep ocpdb --previous-url "$PAGES_URL" --progress-check)
           if [ -n "$ACCEPT_DROP" ]; then
             args+=(--accept-drop "$ACCEPT_DROP")
           fi
           python -B -m ev_price_data.run "${args[@]}"
 
-      # The build completes its check run itself. This is for a build that was stopped before it could.
-      - name: Complete the progress check
-        if: ${{ always() && steps.build.outputs.check_run_id != '' }}
+      - name: Upload the first Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          name: github-pages-first
+          path: public-first
+
+      - name: Deploy the first publication to GitHub Pages
+        id: first_deployment
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-first
+
+      - name: Build and validate dataset with Germany
+        id: build
+        if: ${{ steps.first_build.outputs.kept_sources != '' }}
+        env:
+          ACCEPT_DROP: ${{ inputs.accept_drop }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          args=(--output public --previous-dir public-first --keep qualicharge,ndw,charging_export,osm,sfoe --progress-check)
+          if [ -n "$ACCEPT_DROP" ]; then
+            args+=(--accept-drop "$ACCEPT_DROP")
+          fi
+          python -B -m ev_price_data.run "${args[@]}"
+
+      # A build completes its check run itself. This is for a build that was stopped before it could.
+      - name: Complete the progress checks
+        if: ${{ always() && (steps.first_build.outputs.check_run_id != '' || steps.build.outputs.check_run_id != '') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
-          CHECK_RUN: repos/${{ github.repository }}/check-runs/${{ steps.build.outputs.check_run_id }}
+          CHECK_RUNS: repos/${{ github.repository }}/check-runs
+          FIRST_ID: ${{ steps.first_build.outputs.check_run_id }}
+          FIRST_OUTCOME: ${{ steps.first_build.outcome }}
+          ID: ${{ steps.build.outputs.check_run_id }}
           OUTCOME: ${{ steps.build.outcome }}
         run: |
-          if [ "$(gh api "$CHECK_RUN" --jq .status)" = completed ]; then
-            exit 0
-          fi
-          case "$OUTCOME" in
-            success|cancelled) conclusion="$OUTCOME" ;;
-            *) conclusion=failure ;;
-          esac
-          gh api --method PATCH "$CHECK_RUN" -f status=completed -f conclusion="$conclusion" --silent
+          # ID of the check run, which is empty if the build has none, and outcome of the build.
+          complete() {
+            if [ -z "$1" ] || [ "$(gh api "$CHECK_RUNS/$1" --jq .status)" = completed ]; then
+              return 0
+            fi
+            case "$2" in
+              success|cancelled) conclusion="$2" ;;
+              *) conclusion=failure ;;
+            esac
+            gh api --method PATCH "$CHECK_RUNS/$1" -f status=completed -f conclusion="$conclusion" --silent
+          }
+          result=0
+          complete "$FIRST_ID" "$FIRST_OUTCOME" || result=1
+          complete "$ID" "$OUTCOME" || result=1
+          exit "$result"
 
       - name: Upload Pages artifact
+        if: ${{ steps.first_build.outputs.kept_sources != '' }}
         uses: actions/upload-pages-artifact@v3
         with:
+          name: github-pages-full
           path: public
 
       - name: Deploy to GitHub Pages
         id: deployment
+        if: ${{ steps.first_build.outputs.kept_sources != '' }}
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: github-pages-full
 
       # GitHub disables scheduled workflows in public repos after 60 days without activity. The commit
       # is made even if the build has failed, and its own failure does not fail the run.
@@ -125,9 +169,9 @@ jobs:
 
       # Last, so that everything else is published first.
       - name: Fail if a source is missing
-        if: ${{ steps.build.outputs.missing_sources != '' }}
+        if: ${{ (steps.build.outcome == 'skipped' && steps.first_build.outputs.missing_sources || steps.build.outputs.missing_sources) != '' }}
         env:
-          MISSING: ${{ steps.build.outputs.missing_sources }}
+          MISSING: ${{ steps.build.outcome == 'skipped' && steps.first_build.outputs.missing_sources || steps.build.outputs.missing_sources }}
         run: |
           echo "::error::Published without these sources: $MISSING"
           exit 1

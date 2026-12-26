@@ -7,7 +7,7 @@ GitHub drops many scheduled workflow runs. `trigger_workflows.py` starts them on
 | `status-fr.yml` | Minute 7 and 37 of every hour | A run is active |
 | `daily.yml` | 03:17, checked again at 09:17 and 15:17 | A run is active, or today's data is published |
 
-"Today's data" means that `created` in the published `index.json` is later than 21:17 before the last 03:17.
+"Today's data" means that `created` in the published `index.json` is later than 21:17 before the last 03:17. A run of `daily.yml` that ended after its first publication counts as well, so it is not started again that day.
 
 The `schedule` entries in the workflows still exist as a backup. They can cause an additional, late run.
 

@@ -81,7 +81,7 @@ class _Source:
 class Progress(logging.Handler):
     """Collects from the log records what each source and stage is doing.
 
-    A record can carry `state` (running, done, failed), `seconds`, `points`, `priced` and `reason` of
+    A record can carry `state` (running, done, failed, kept), `seconds`, `points`, `priced` and `reason` of
     its source, or `stage` and `seconds` of a stage.
     """
 
@@ -120,13 +120,17 @@ class Progress(logging.Handler):
     def title(self, conclusion: str | None = None) -> str:
         with self.lock:
             elapsed = _duration(self._clock() - self.start)
+            # A workflow run can have two builds, which differ in the sources that they keep.
+            names = ", ".join(name for name, s in self.sources.items() if s.state == "kept")
+            kept = f", kept: {names}" if names else ""
             if conclusion is not None:
-                return f"{conclusion} after {elapsed}"
+                return f"{conclusion} after {elapsed}{kept}"
             done = sum(s.state in ("done", "failed") for s in self.sources.values())
             running = ", ".join(name for name, s in self.sources.items() if s.state == "running")
             stage = next((name for name, (_, seconds) in reversed(self.stages.items()) if seconds is None), "")
             now = f"reading {running}" if running else stage or "running"
-            return f"{done} of {len(self.sources)} sources read, {now}, {elapsed}"
+            to_read = sum(s.state != "kept" for s in self.sources.values())
+            return f"{done} of {to_read} sources read, {now}, {elapsed}{kept}"
 
     def table(self, *, live: bool = False) -> str:
         """Markdown. With `live`, also the latest message of each source and the last log lines."""
