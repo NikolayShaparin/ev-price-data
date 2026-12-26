@@ -1,7 +1,7 @@
 """Combines charging points into sites."""
 
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -10,10 +10,17 @@ from .model import ChargingPoint, Current, PowerClass, Site, Tariff, Window
 from .prices import price_of
 
 
-def build_sites(points: Iterable[ChargingPoint], now: datetime, units_per_euro: Mapping[str, Decimal]) -> list[Site]:
+def build_sites(
+    points: Iterable[ChargingPoint],
+    now: datetime,
+    units_per_euro: Mapping[str, Decimal],
+    secondary: Collection[str] = (),
+) -> list[Site]:
     """One site per operator and position, in an order that does not depend on that of the points.
 
     Every point is counted, so points operated by Tesla and duplicates must be removed before.
+    The operator and name of a site are taken from points of the source keys in `secondary` only
+    if no other point of the site has one.
     """
     by_site: dict[tuple[float, float, str], list[ChargingPoint]] = defaultdict(list)
     for point in points:
@@ -39,6 +46,10 @@ def build_sites(points: Iterable[ChargingPoint], now: datetime, units_per_euro: 
             known[key] = price_of(point, now, units_per_euro)
         return known[key]
 
+    def text_of(members: list[ChargingPoint], value: Callable[[ChargingPoint], str | None]) -> str | None:
+        first = _most_common(value(p) for p in members if p.source_key not in secondary)
+        return first or _most_common(map(value, members))
+
     def site(latitude: float, longitude: float, members: list[ChargingPoint]) -> Site:
         time_zone = _most_common(p.time_zone for p in members)
         country = _most_common(p.country for p in members)
@@ -55,8 +66,8 @@ def build_sites(points: Iterable[ChargingPoint], now: datetime, units_per_euro: 
             longitude=longitude,
             country=country,
             time_zone=time_zone,
-            operator=_most_common(_operator(p) for p in members),
-            name=_most_common(_text(p.site_name) for p in members),
+            operator=text_of(members, _operator),
+            name=text_of(members, lambda p: _text(p.site_name)),
             classes=_power_classes(members, tariff_of if has_one_zone else tariff_at_site),
         )
 

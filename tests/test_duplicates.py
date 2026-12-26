@@ -91,6 +91,35 @@ class RegisterTest(unittest.TestCase):
         self.assertEqual({"test", "register"}, self.sources(point(), point(source="register")))
         self.assertEqual({"test", "register"}, self.sources(point(tariff("0")), point(source="register")))
 
+    def yielding(self, *points: ChargingPoint) -> list[str]:
+        """The sources left, with `bnetza` also yielding to chargers without a price."""
+        sites = without_covered_register_entries(
+            build_sites(points, NOW, UNITS_PER_EURO), ("osm", "bnetza"), Counter(), ("bnetza",)
+        )
+        return sorted(c.source_key for site in sites for c in site.classes)
+
+    def test_register_covered_by_unpriced_charger_of_the_same_speed(self):
+        entry = point(source="bnetza", power_kw=22, operator="R")
+        for metres, left in ((0, ["test"]), (97, ["test"]), (103, ["bnetza", "test"])):
+            with self.subTest(metres):
+                other = point(power_kw=11, latitude=entry.latitude + metres * METRE, operator="A")
+                self.assertEqual(left, self.yielding(entry, other))
+        self.assertEqual(["bnetza", "test"], self.yielding(entry, point(power_kw=150, operator="A")))
+        self.assertEqual(["test"], self.yielding(entry, point(PRICE, power_kw=11, operator="A")))
+        # In the same site as well.
+        self.assertEqual(["test"], self.yielding(entry, point(power_kw=22, operator="R")))
+
+    def test_entries_of_one_register_do_not_remove_each_other(self):
+        entries = [point(source="bnetza", operator=name) for name in ("A", "A", "B")]
+        self.assertEqual(["bnetza", "bnetza"], self.yielding(*entries))
+
+    def test_only_the_named_register_is_covered_by_unpriced_chargers(self):
+        osm = point(source="osm", operator="O")
+        self.assertEqual(["osm", "test"], self.yielding(osm, point(operator="A")))
+        # Where two registers meet, the other one stays.
+        for operator in ("O", "R"):
+            self.assertEqual(["osm"], self.yielding(osm, point(source="bnetza", operator=operator)))
+
     def test_same_result_as_comparing_all_pairs(self):
         numbers = random.Random(1)
         # The 180th meridian and the pole are places at which a grid of degrees would fail.

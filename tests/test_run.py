@@ -1058,6 +1058,85 @@ class PartsTest(_BuildTest):
         self.assertEqual(["2026-07-01", "2026-06-30", "2026-07-01"], [p[2] for p in self.parts(second).values()])
         self.assertEqual([], summary.missing_sources)
 
+    def published_with_one_history(self, *, age: timedelta = DAY, tiny: int = 5) -> Path:
+        """As earlier versions published: one history of all parts, here with a rejected series."""
+        points = [
+            p
+            for part, size in (self.SIZES | {self.tiny: tiny}).items()
+            for p in _german_points(size, part=part)
+        ]
+        whole = replace(_current_adapter("ocpdb", points), current_rules=self.germany.current_rules)
+        published = self.build("one-history", self.adapters() | {"ocpdb": whole}, now=NOW - age)[0]
+        path = published / "history" / "ocpdb.json.gz"
+        saved = history.load(path)
+        history.save(path, replace(saved, drop=history.Drop(NOW - age, history.Counts(1, 1), 3)))
+        return published
+
+    def part_history(self, output: Path, part: str) -> history.History | None:
+        return history.load(output / "history" / "ocpdb" / f"{part}.json.gz")
+
+    def test_parts_are_kept_from_the_history_of_the_whole_source(self):
+        published = self.published_with_one_history(tiny=0)
+        requested: list[str] = []
+        with _server(published):
+            serve = run.download
+
+            def recorded(url: str, target: Path, **options) -> None:
+                requested.append(url.removeprefix(URL + "/"))
+                serve(url, target, **options)
+
+            with patch.object(run, "download", recorded):
+                first, summary, _ = self.build("first", self.german(), keep=("ocpdb",), previous_url=URL)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual({self.big: (40, 40, "2026-06-30"), self.other: (30, 30, "2026-06-30")}, self.parts(first))
+        self.assertEqual(["kept"] * 2, self.reasons(summary)[:2])
+        self.assertEqual(self.unit_names(self.tiny), summary.missing_sources)
+        self.assertEqual(1, requested.count("history/ocpdb.json.gz"))
+        self.assertFalse((first / "history" / "ocpdb.json.gz").exists())
+        self.assertIsNone(self.part_history(first, self.tiny))
+        for part, size in ((self.big, 40), (self.other, 30)):
+            saved = self.part_history(first, part)
+            self.assertEqual((size, NOW - DAY, None), (len(saved.good.points), saved.good.run_time, saved.drop))
+            self.assertEqual(history.Counts(size, size), saved.good.counts)
+
+        others = tuple(n for n in self.names if n != "ocpdb")
+        second, summary, _ = self.build("second", self.german(other=None), keep=others, previous_dir=first)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual(["new result", "source failed", "first result"], self.reasons(summary))
+        self.assertEqual(
+            {self.big: (40, 40, "2026-07-01"), self.other: (30, 30, "2026-06-30"), self.tiny: (5, 5, "2026-07-01")},
+            self.parts(second),
+        )
+
+    def test_part_from_the_history_of_the_whole_source_expires_after_its_run(self):
+        published = self.published_with_one_history(age=13 * DAY)
+        first, _, _ = self.build("first", self.german(), keep=("ocpdb",), previous_dir=published)
+        self.assertEqual((30, 30, "2026-06-18"), self.parts(first)[self.other])
+        output, summary, _ = self.build("later", self.german(other=None), previous_dir=first, now=NOW + 2 * DAY)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual((30, 0, "2026-06-18"), self.parts(output)[self.other])
+
+    def test_damaged_history_of_a_part_is_not_replaced_by_that_of_the_whole_source(self):
+        published = self.published_with_one_history()
+        path = published / "history" / "ocpdb" / "datex2_enbw.json.gz"
+        path.parent.mkdir()
+        path.write_bytes(gzip.compress(b"broken"))
+        with self.assertRaisesRegex(PreviousStateError, "ocpdb/datex2_enbw.*unusable.*datex2_enbw.json.gz"):
+            self.build("failed", self.german(other=None), previous_dir=published)
+
+    def test_damaged_history_of_the_whole_source(self):
+        published = self.published_with_one_history()
+        (published / "history" / "ocpdb.json.gz").write_bytes(gzip.compress(b"broken"))
+        with self.assertRaisesRegex(PreviousStateError, "unusable.*ocpdb.json.gz"):
+            self.build("failed", self.german(other=None), previous_dir=published)
+
+    def test_history_of_a_part_goes_before_that_of_the_whole_source(self):
+        published = self.published(age=2 * DAY)
+        old = self.published_with_one_history()
+        (published / "history" / "ocpdb.json.gz").write_bytes((old / "history" / "ocpdb.json.gz").read_bytes())
+        output, _, _ = self.build("failing", self.german(other=None), previous_dir=published)
+        self.assertEqual((30, 30, "2026-06-29"), self.parts(output)[self.other])
+
     def test_two_builds_without_german_data_before(self):
         for name, published in (("nothing", None), ("others", self.build("no-germany", self.adapters_without_germany())[0])):
             with self.subTest(name):
@@ -1087,6 +1166,133 @@ class PartsTest(_BuildTest):
         self.assertEqual([], parts["a"])
         self.assertIs(locations["b"], parts["b"])
         self.assertIsInstance(parts["c"], FileNotFoundError)
+
+
+class GermanSourcesTest(_BuildTest):
+    """OCPDB, the export that stands in for it, and the register, with the adapters of the pipeline."""
+
+    PART, CPO = "datex2_enbw", "mob-enbwag"
+
+    def setUp(self):
+        super().setUp()
+        self.descriptions = dict(SOURCE_DESCRIPTIONS)
+        self.real = {a.name: a for a in run.MAIN_ADAPTERS}
+
+    def chargers(self, source: str, numbers, *tariffs, **fields) -> list[ChargingPoint]:
+        """Charger `n` is 1 km north of charger `n - 1`, and has the same ID in every source."""
+        return [
+            point(
+                *tariffs,
+                source=source,
+                evse_id=None if source == "bnetza" else f"DE*EXA*E{n}",
+                operator=f"DE {n}",
+                latitude=49.1 + n * 0.01,
+                longitude=9.0,
+                **fields,
+            )
+            for n in numbers
+        ]
+
+    def german_sources(self, ocpdb=range(9), export=range(10), register=range(12)) -> dict[str, SourceAdapter]:
+        """The numbers of the chargers that each source has. None for one that fails."""
+        results = {
+            "ocpdb": None if ocpdb is None else self.chargers("ocpdb", ocpdb, tariff("0.49"), sub_source=self.PART),
+            "charging_export_de": None
+            if export is None
+            else self.chargers("charging_export_de", export, tariff("0.59"), sub_source=self.CPO),
+            "bnetza": None if register is None else self.chargers("bnetza", register),
+        }
+        adapters = {}
+        for name, points in results.items():
+            fetch = (_failing_adapter(name) if points is None else _current_adapter(name, points)).fetch
+            if name == "ocpdb":
+                adapters[name] = replace(self.real[name], parts=(self.PART,), fetch=_as_part(self.PART, fetch))
+            else:
+                adapters[name] = replace(self.real[name], fetch=fetch)
+        return adapters
+
+    def counts(self, output: Path) -> dict[str, tuple[int, int]]:
+        return {key: (s["points"], s["pricedPoints"]) for key, s in self.index(output)["sources"].items()}
+
+    def first_build(self) -> Path:
+        output, summary, _ = self.build("first", self.german_sources(), keep=("ocpdb",))
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual({"charging_export_de/mob-enbwag": (10, 10), "bnetza": (2, 0)}, self.counts(output))
+        self.assertEqual([f"ocpdb/{self.PART}"], summary.missing_sources)
+        return output
+
+    def second_build(self) -> Path:
+        output, summary, _ = self.build(
+            "second", self.german_sources(), keep=("charging_export_de", "bnetza"), previous_dir=self.first_build()
+        )
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual([], summary.missing_sources)
+        self.assertEqual([], summary.source_warnings)
+        self.assertEqual(0, summary.accepted_loss)
+        self.assertEqual(
+            {f"ocpdb/{self.PART}": (9, 9), "charging_export_de/mob-enbwag": (1, 1), "bnetza": (2, 0)},
+            self.counts(output),
+        )
+        return output
+
+    def test_registration(self):
+        names = [a.name for a in run.MAIN_ADAPTERS]
+        self.assertEqual(names.index("ocpdb") + 1, names.index("charging_export_de"))
+        self.assertEqual("bnetza", names[-1])
+        self.assertEqual(run.germany_export.ALLOWED_CPOS, self.real["charging_export_de"].sub_sources)
+        self.assertIs(run.germany_export.with_current_rules, self.real["charging_export_de"].current_rules)
+        self.assertEqual(
+            {"bnetza"}, {a.name for a in run.MAIN_ADAPTERS if a.covered_by_unpriced and a.is_register}
+        )
+
+    def test_licences_and_credits(self):
+        for cpo, part in (("mob-chargecloudgmbh", "chargecloud"), ("mob-enbwag", "enbw"), ("mob-desma", "smatrics")):
+            with self.subTest(cpo):
+                export = SOURCE_DESCRIPTIONS[f"charging_export_de/{cpo}"]
+                self.assertEqual(SOURCE_DESCRIPTIONS[f"ocpdb/datex2_{part}"].licence, export.licence)
+                self.assertIn("Mobilithek", export.changes)
+                self.assertIn("ODbL-1.0", export.changes)
+                self.assertNotIn("Belgian", export.changes)
+        register = SOURCE_DESCRIPTIONS["bnetza"]
+        self.assertEqual(("Bundesnetzagentur.de", "CC-BY-4.0"), (register.credit, register.licence.name))
+        self.assertIn(run.bnetza.PAGE_URL, register.changes)
+
+    def test_export_gives_way_to_ocpdb(self):
+        published = self.second_build()
+        # The index now lists only one of the ten chargers of the export.
+        output, summary, _ = self.build("next", self.german_sources(), now=NOW + DAY, previous_dir=published)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual([], summary.source_warnings)
+        self.assertEqual(self.counts(published), self.counts(output))
+
+        (published / "history" / "charging_export_de.json.gz").unlink()
+        output, summary, _ = self.build("lost", self.german_sources(), now=NOW + DAY, previous_dir=published)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual(["charging_export_de is published, but its history is missing"], summary.source_warnings)
+        self.assertEqual(self.counts(published), self.counts(output))
+
+    def test_export_takes_over_when_ocpdb_has_expired(self):
+        published = self.second_build()
+        adapters = self.german_sources(ocpdb=None)
+        output, summary, _ = self.build("failing", adapters, now=NOW + DAY, previous_dir=published)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual(self.counts(published), self.counts(output))
+
+        output, summary, _ = self.build("expired", adapters, now=NOW + 15 * DAY, previous_dir=output)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual([], summary.missing_sources)
+        self.assertEqual({"charging_export_de/mob-enbwag": (10, 10), "bnetza": (2, 0)}, self.counts(output))
+
+    def test_expired_chargers_that_no_other_source_has_stay(self):
+        published = self.second_build()
+        adapters = self.german_sources(ocpdb=None, export=range(5))
+        output, _, _ = self.build(
+            "expired", adapters, now=NOW + 15 * DAY, previous_dir=published, accept_drop=("charging_export_de",)
+        )
+        self.assertEqual(
+            {f"ocpdb/{self.PART}": (4, 0), "charging_export_de/mob-enbwag": (5, 5), "bnetza": (3, 0)},
+            self.counts(output),
+        )
 
 
 class PatientTest(unittest.TestCase):

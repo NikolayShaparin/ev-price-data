@@ -6,7 +6,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A price that is known only for another way of paying is published as approximate, with the reason, for the listed operators only.
 - Tesla sites are not included.
 
-**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany, Belgium, Switzerland (separate dataset outside ODbL) and Italy (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, and the builder and workflow for the live status of France exist.
+**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL) and Italy (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, and the builder and workflow for the live status of France exist.
 
 ## Layout
 
@@ -27,7 +27,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/exchange_rates.py` | Loads ECB daily exchange rates |
 | `ev_price_data/run.py` | Runs the complete daily pipeline for the ODbL and SFOE datasets |
 | `ev_price_data/progress.py` | Log lines, the summary table, and the check run that shows the progress |
-| `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `germany`, `belgium`, `switzerland`, `italy`) |
+| `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `germany`, `germany_export`, `bnetza`, `belgium`, `switzerland`, `italy`), and the outline of Germany |
 | `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `.github/workflows/status-fr.yml` | Publishes the live status of France |
@@ -48,28 +48,47 @@ For each source, on its own, so that the failure of one does not affect another.
 Then with the points of all sources, the preferred source first:
 
 6. `without_tesla` again, because a result of an earlier run can be older than the rule.
-7. `without_duplicates`: keeps each EVSE ID from the first source that contains it.
-8. `build_sites`: combines the points into sites and determines their prices.
-9. `without_covered_register_entries`: leaves out entries without a price if they come from a source marked as a register and a priced charger of the same speed is within 100 m.
+7. `without_duplicates`: keeps each EVSE ID from the first source that contains it. The points of a result that has expired come after all others, so they hide no point of a less preferred source.
+8. `build_sites`: combines the points into sites and determines their prices. The entries of the German register do not name a site that another source names.
+9. `without_covered_register_entries`: leaves out entries without a price if they come from a source marked as a register and a priced charger of the same speed is within 100 m. An entry of the German register is also left out if the charger of another source there has no price. Speed means fast (from 50 kW) or not.
 10. `write_dataset`: writes into an empty or new directory. It never deletes or replaces a file. The same input always gives the same bytes.
 11. `check_dataset`: if it reports an error, nothing is published.
 
-The history files are published with the dataset, and `check_dataset` is told their paths. A source without a usable new result keeps its last good one with its data time. After 14 days its chargers stay, without prices. The rules, also for a source that has become smaller for good, are described in `history.py`.
+The history files are published with the dataset, and `check_dataset` is told their paths. A source without a usable new result keeps its last good one with its data time. After 14 days its chargers stay, without prices. A German charger may then be represented by its register entry or by another charger of the same speed within 100 m. The rules, also for a source that has become smaller for good, are described in `history.py`.
 
-Germany consists of 9 parts, one for each data provider. Each part has a last good result of its own, in `history/ocpdb/<provider>.json.gz`, and steps 3 to 5 are done for each part. If only some providers can be read, their new data is used, and each of the others keeps its own last good result, with its own data time and its own 14 days. A provider counts as read only if all its pages arrived. If the tariffs or their assignments to the chargers are not complete, no new German data is used, as prices could be wrong.
+## Germany
+
+There are three sources. Where two have the same charger, the first one in this list is used:
+
+| Source | Content | If it cannot be read |
+|---|---|---|
+| `ocpdb` | [OCPDB of MobiData BW](https://mobidata-bw.de/dataset/e-ladesaulen), 9 data providers, with prices | Each provider keeps its last good result |
+| `charging_export_de` | Backup for chargecloud, EnBW and SMATRICS: the [jeroentrappers/charging export](https://charging.appmire.be), which gets their data from the German access point Mobilithek, with prices | Its last good result is used |
+| `bnetza` | [Charging register of the Bundesnetzagentur](https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/Ladesaeulenkarte/start.html), updated about monthly, without prices | Its last good result is used |
+
+All three are read every day, and the register is always shown, not only when something is missing. What the map shows:
+
+- A charger that OCPDB and the export have is matched by its EVSE ID and published from OCPDB.
+- An entry of the register is published only if no charger of the same speed from another source is within 100 m, with or without a price.
+- While a provider of OCPDB is missing, its last good result is published, with prices for 14 days. After that its chargers have no price, and those of chargecloud, EnBW and SMATRICS that the export has are published from the export, with its prices.
+- Of a provider of OCPDB without any result, the map shows what the export has. Where neither has a charger, the register shows it, without a price.
+
+The export does not state all terms of some fees, so those prices are unknown, see `sources/germany_export.py`. It counts as read only if its files match the sizes and checksums in its index and it is at most 3 days old. Of the register, a file that was visibly cut off is not used, a unit listed twice counts once, and entries whose coordinates have no decimal places are left out.
+
+The data of OCPDB consists of 9 parts, one for each data provider. Each part has a last good result of its own, in `history/ocpdb/<provider>.json.gz`, and steps 3 to 5 are done for each part. Earlier versions saved one history of all providers, `history/ocpdb.json.gz`. A provider without a file of its own takes its points from there, with the time of their data and of their run. If only some providers can be read, their new data is used, and each of the others keeps its own last good result, with its own data time and its own 14 days. A provider counts as read only if all its pages arrived. If the tariffs or their assignments to the chargers are not complete, no new German data is used, as prices could be wrong.
 
 A result that is more than 30% lower than the last good one is not used. Some providers have only a few chargers, so for a German provider a loss of up to 10 sites and 10 points with a price is accepted, whatever its size. A result without any point is never accepted.
 
 ## Two publications a day
 
-Reading Germany can take hours, all other sources take a few minutes. So one run of the daily workflow usually builds and publishes twice:
+Reading OCPDB can take hours, all other sources take a few minutes. So one run of the daily workflow usually builds and publishes twice:
 
-1. `--keep ocpdb`: all other countries are read and published. Each German provider keeps the data of its last good result, with its data time. On the first run there is none, so the map shows no German chargers until the second publication.
-2. `--keep qualicharge,ndw,charging_export,osm,sfoe`: only Germany is read. Everything else is taken from the first publication, which this build reads with `--previous-dir`. If the first build could not read Italy, `osm` is left out of `--keep` and named with `--patient`, so this build reads it again. The workflow learns this from the output `failed_sources` of the first build, which names the sources that failed, also those whose history stands in. No other source is read again.
+1. `--keep ocpdb`: everything except OCPDB is read and published, also the German export and register. Each provider of OCPDB keeps the data of its last good result, with its data time. Before the first publication there is none, so until the second publication Germany is shown from the export and the register.
+2. `--keep qualicharge,ndw,charging_export_de,charging_export,osm,bnetza,sfoe`: only OCPDB is read. Everything else is taken from the first publication, which this build reads with `--previous-dir`. If the first build could not read Italy, `osm` is left out of `--keep` and named with `--patient`, so this build reads it again. The workflow learns this from the output `failed_sources` of the first build, which names the sources that failed, also those whose history stands in. No other source is read again.
 
 `--patient` takes a comma-separated list of source names that have a patient way of reading, which is only `osm`. Such a source, if it is read, waits longer for a busy server, but once the other sources of its dataset are read, only as long as its requests succeed, so it delays the publication of Germany little.
 
-`--keep` takes a comma-separated list of source names. A kept source is not downloaded. Its history is used and saved unchanged, its prices expire after 14 days as usual, and the log calls it `kept`. A name that `--sources` leaves out is ignored. `ocpdb` stands for all German providers, here and for `--accept-drop`. A kept source without a history is not in the dataset. It gives no warning, but counts as missing.
+`--keep` takes a comma-separated list of source names. A kept source is not downloaded. Its history is used and saved unchanged, its prices expire after 14 days as usual, and the log calls it `kept`. A name that `--sources` leaves out is ignored. `ocpdb` stands for all its providers, here and for `--accept-drop`. A kept source without a history is not in the dataset. It gives no warning, but counts as missing.
 
 A source is read despite `--keep` if the published index lists it and there is no usable history of it, for example after a change of the fields of the model. Then the rules of the published state apply to it as to any other source. In the daily workflow that happens to Germany, also if it is true for only one of its providers: the first build reads all of Germany, so the other countries wait for it, and there is no second build. The workflow learns this from the output `kept_sources` of the first build.
 
@@ -173,4 +192,4 @@ python -m unittest
 
 ## Licences
 
-Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources. The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
+Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).

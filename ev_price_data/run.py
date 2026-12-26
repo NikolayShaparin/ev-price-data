@@ -39,6 +39,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ from .history import Counts, History, HistoryError, Reason, Result
 from .model import ChargingPoint
 from .prices import MAX_EUR_PER_FEE, MAX_EUR_PER_KWH, MIN_EUR_PER_KWH, price_of
 from .sites import build_sites
-from .sources import belgium, france, germany, italy, netherlands, switzerland
+from .sources import belgium, bnetza, france, germany, germany_export, italy, netherlands, switzerland
 from .tesla import without_tesla
 
 CC_BY_4 = Licence("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/")
@@ -112,6 +113,14 @@ _BE_EXPORT_CHANGES = (
     CHANGES
     + " Derived from open EV charging data published via the Belgian National Access Point"
     " (transportdata.be) under AFIR Article 20, via the jeroentrappers/charging export (ODbL-1.0)."
+)
+_DE_EXPORT_CHANGES = (
+    CHANGES + " Obtained via the jeroentrappers/charging export (https://charging.appmire.be, ODbL-1.0),"
+    " which gets it from the German access point Mobilithek."
+)
+_BNETZA_CHANGES = (
+    "Converted to another format and combined with other sources. Prices are not included; Tesla sites and"
+    f" entries near a charger of the same speed from another source were left out. Register: {bnetza.PAGE_URL}"
 )
 _OSM_CHANGES = (
     "Converted to another format and combined with other sources. Prices are not included;"
@@ -183,6 +192,24 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
     ),
+    "charging_export_de/mob-chargecloudgmbh": SourceDescription(
+        name="chargecloud via charging export (Germany)",
+        credit="chargecloud GmbH, Mobilithek, jeroentrappers/charging",
+        licence=CC0_1,
+        changes=_DE_EXPORT_CHANGES,
+    ),
+    "charging_export_de/mob-enbwag": SourceDescription(
+        name="EnBW via charging export (Germany)",
+        credit="EnBW AG, Mobilithek, jeroentrappers/charging",
+        licence=CC_BY_4,
+        changes=_DE_EXPORT_CHANGES,
+    ),
+    "charging_export_de/mob-desma": SourceDescription(
+        name="SMATRICS via charging export (Germany)",
+        credit="SMATRICS, Mobilithek, jeroentrappers/charging",
+        licence=CC0_1,
+        changes=_DE_EXPORT_CHANGES,
+    ),
     "charging_export/ecomovement": SourceDescription(
         name="Eco-Movement via charging export (Belgium)",
         credit="Eco-Movement, transportdata.be, jeroentrappers/charging",
@@ -200,6 +227,12 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         credit="Group INDIGO, transportdata.be, jeroentrappers/charging",
         licence=ODBL,
         changes=_BE_EXPORT_CHANGES,
+    ),
+    "bnetza": SourceDescription(
+        name="Bundesnetzagentur charging register (Germany)",
+        credit="Bundesnetzagentur.de",
+        licence=CC_BY_4,
+        changes=_BNETZA_CHANGES,
     ),
     "osm": SourceDescription(
         name="OpenStreetMap (Italy, San Marino, Vatican City)",
@@ -232,6 +265,8 @@ class SourceAdapter:
     fetch: Callable[[Path, Counter[str], datetime], _Read]
     is_register: bool = False
     """Entries without a price from register sources are dropped within 100 m of a priced charger of the same speed."""
+    covered_by_unpriced: bool = False
+    """For a register: its entries are also dropped near a charger of another source that has no price."""
     sub_sources: frozenset[str] | None = None
     """Those that may be published, None if the source has no parts."""
     current_rules: Callable[[Iterable[ChargingPoint], Counter[str]], Iterable[ChargingPoint]] | None = None
@@ -280,6 +315,18 @@ def _fetch_belgium(directory: Path, problems: Counter[str], _now: datetime) -> t
     return list(belgium.read_points(ndjson_paths, problems)), belgium.data_time(index_path)
 
 
+def _fetch_germany_export(
+    directory: Path, problems: Counter[str], _now: datetime
+) -> tuple[list[ChargingPoint], datetime]:
+    index_path, ndjson_paths = germany_export.download_files(directory)
+    return list(germany_export.read_points(ndjson_paths, problems)), germany_export.data_time(index_path)
+
+
+def _fetch_bnetza(directory: Path, problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
+    register_file = bnetza.download_files(directory)
+    return list(bnetza.read_points(register_file, problems)), bnetza.data_time(register_file)
+
+
 def _fetch_italy(
     directory: Path, problems: Counter[str], _now: datetime, others_done: threading.Event | None = None
 ) -> tuple[list[ChargingPoint], datetime]:
@@ -292,7 +339,7 @@ def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -
     return list(switzerland.read_points(location_pages, tariff_pages, problems)), now
 
 
-# Ordered by preference: direct official sources come before the third-party export and the register.
+# Ordered by preference: direct official sources come before the third-party exports and the registers.
 MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     SourceAdapter("qualicharge", _fetch_france),
     SourceAdapter("ndw", _fetch_netherlands),
@@ -303,8 +350,17 @@ MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
         warn_about=germany.DIFFERS_FROM_CONFIRMED,
         parts=germany.ENABLED_SUB_SOURCES,
     ),
+    # Stands in for three providers of OCPDB.
+    SourceAdapter(
+        "charging_export_de",
+        _fetch_germany_export,
+        sub_sources=germany_export.ALLOWED_CPOS,
+        current_rules=germany_export.with_current_rules,
+    ),
     SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
     SourceAdapter("osm", _fetch_italy, is_register=True, fetch_patiently=_fetch_italy),
+    # Shows every German location that no other source has, so also the chargers without any price.
+    SourceAdapter("bnetza", _fetch_bnetza, is_register=True, covered_by_unpriced=True),
 )
 SFOE_ADAPTER = SourceAdapter("sfoe", _fetch_switzerland)
 
@@ -582,10 +638,29 @@ def _load_previous_state(
         else:
             raise
 
+    @cache
+    def whole_history(source: str) -> History | HistoryError | None:
+        """The one history of all parts of a source, as earlier versions saved it. Loaded only once."""
+        path = _previous_file(previous_dir, previous_url, f"history/{source}.json.gz", cache_dir)
+        try:
+            return history.load(path) if path is not None else None
+        except HistoryError as error:
+            return error
+
     for adapter in (unit for source in adapters for unit in source.units()):
+        source, _, part = adapter.name.partition("/")
+        from_whole = False
         try:
             path = _previous_file(previous_dir, previous_url, f"history/{adapter.name}.json.gz", cache_dir)
             loaded = history.load(path) if path is not None else None
+            # Only a missing file of a part is replaced, not a damaged one.
+            if path is None and part:
+                whole = whole_history(source)
+                if isinstance(whole, HistoryError):
+                    raise whole
+                if whole is not None:
+                    # A rejected series of the whole source says nothing about one part.
+                    loaded, from_whole = replace(whole, drop=None), True
         except PreviousStateError as error:
             if not optional:
                 raise
@@ -600,7 +675,8 @@ def _load_previous_state(
         publishable = _publishable(adapter, descriptions)
         good = loaded.good
         points = tuple(p for p in good.points if publishable(p.source, p.sub_source or ""))
-        if len(points) != len(good.points):
+        # The history of the whole source also has the points of the other parts, which are left out here.
+        if len(points) != len(good.points) and not from_whole:
             _source_log(adapter.name).info(
                 "%d points of the history are no longer published", len(good.points) - len(points)
             )
@@ -756,8 +832,11 @@ def _build_dataset(
     be downloaded and there is no new result; other problems with it affect only this dataset.
     """
     all_points: list[ChargingPoint] = []
+    # Without prices, so they come after all others and hide no point of a less preferred source.
+    expired_points: list[ChargingPoint] = []
     source_times: dict[str, datetime] = {}
     register_sources: set[str] = set()
+    covered_by_unpriced: set[str] = set()
     histories_to_save: list[tuple[str, History]] = []
     accepted_loss = 0
     expired = False
@@ -873,9 +952,11 @@ def _build_dataset(
                 source_times[unit.name] = choice.data_time
             accepted_loss += choice.sites_lost
             expired = expired or choice.expired
-            all_points.extend(choice.points)
+            (expired_points if choice.expired else all_points).extend(choice.points)
             if unit.is_register:
                 register_sources.add(unit.name)
+                if unit.covered_by_unpriced:
+                    covered_by_unpriced.add(unit.name)
         warnings += [f"{', '.join(names)}: {problem}" for problem, names in to_warn.items()]
         if adapter.parts:
             reason = _reason_of_parts(details, source_reasons)
@@ -884,13 +965,14 @@ def _build_dataset(
     with _stage(f"{prefix}combining"):
         combined_problems: Counter[str] = Counter()
         # Step 6: run Tesla removal again in case a reused history predates a new Tesla rule.
-        no_tesla = without_tesla(all_points, combined_problems)
+        no_tesla = without_tesla([*all_points, *expired_points], combined_problems)
         # Step 7: keep each EVSE ID from the first (most preferred) source only.
         deduped = without_duplicates(no_tesla, combined_problems)
         # Step 8: build sites and compute prices.
-        sites = build_sites(deduped, now, limits.units_per_euro)
-        # Step 9: drop unpriced register entries within 100 m of a priced charger of the same speed.
-        sites = without_covered_register_entries(sites, register_sources, combined_problems)
+        # Register entries that may be left out next must not rename the sites of other sources.
+        sites = build_sites(deduped, now, limits.units_per_euro, secondary=covered_by_unpriced)
+        # Step 9: drop register entries within 100 m of a charger of the same speed that makes them needless.
+        sites = without_covered_register_entries(sites, register_sources, combined_problems, covered_by_unpriced)
     if combined_problems:
         _LOG.info("combined problems: %s", dict(combined_problems))
 

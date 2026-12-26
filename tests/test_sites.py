@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, time
 from decimal import Decimal
 
@@ -106,6 +107,15 @@ class BuildSitesTest(unittest.TestCase):
         [site] = sites(point(longitude=-0.000001))
         self.assertEqual("0.0", str(site.longitude))
 
+
+class SecondarySourceTest(unittest.TestCase):
+    def test_operator_and_name_come_from_secondary_sources_only_without_others(self):
+        other = point(operator="Aral pulse", site_name="Lidl")
+        entries = [point(source="bnetza", operator="Aral Pulse", site_name="6597_Lidl") for _ in range(2)]
+        [site] = build_sites([other, *entries], NOW, UNITS_PER_EURO, secondary=("bnetza",))
+        self.assertEqual(("Aral pulse", "Lidl"), (site.operator, site.name))
+        [site] = build_sites([replace(other, site_name=None), *entries], NOW, UNITS_PER_EURO, secondary=("bnetza",))
+        self.assertEqual(("Aral pulse", "6597_Lidl"), (site.operator, site.name))
 
 if __name__ == "__main__":
     unittest.main()

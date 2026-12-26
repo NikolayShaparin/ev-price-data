@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       accept_drop:
-        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, ocpdb, charging_export, osm, sfoe"
+        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, ocpdb, charging_export_de, charging_export, osm, bnetza, sfoe"
         required: false
         default: ""
         type: string
@@ -42,10 +42,10 @@ jobs:
       - name: Run unit tests
         run: python -B -m unittest
 
-      # Germany can take hours, so all other countries are published first, with the German data of the
-      # last run. The second build then reads Germany and keeps everything else, except Italy if the
-      # first one could not read it: that is asked again, patiently while Germany is read. The first one
-      # reads Germany as well if its history is unusable, and then there is no second one.
+      # OCPDB, the main source for Germany, can take hours, so everything else is published first, with its
+      # data of the last run. The second build then reads it and keeps everything else, except Italy if the
+      # first one could not read it: that is asked again, patiently while OCPDB is read. The first one
+      # reads OCPDB as well if its history is unusable, and then there is no second one.
       - name: Build and validate the first publication
         id: first_build
         env:
@@ -85,8 +85,8 @@ jobs:
         run: |
           args=(--output public --previous-dir public-first --progress-check)
           case " $FAILED " in
-            *" osm "*) args+=(--keep qualicharge,ndw,charging_export,sfoe --patient osm) ;;
-            *) args+=(--keep qualicharge,ndw,charging_export,osm,sfoe) ;;
+            *" osm "*) args+=(--keep qualicharge,ndw,charging_export_de,charging_export,bnetza,sfoe --patient osm) ;;
+            *) args+=(--keep qualicharge,ndw,charging_export_de,charging_export,osm,bnetza,sfoe) ;;
           esac
           if [ -n "$ACCEPT_DROP" ]; then
             args+=(--accept-drop "$ACCEPT_DROP")
