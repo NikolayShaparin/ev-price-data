@@ -1,5 +1,6 @@
 import json
 import tempfile
+import threading
 import unittest
 from collections import Counter
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ from typing import Any
 from unittest import mock
 from urllib.parse import parse_qs
 
+from ev_price_data.download import LONGEST_PAUSE_SECONDS, DownloadError
 from ev_price_data.model import ChargingPoint, Current
 from ev_price_data.sources import italy
 from ev_price_data.tesla import is_operated_by_tesla
@@ -227,7 +229,105 @@ class ItalyTest(unittest.TestCase):
         self.assertEqual(
             "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)", call.kwargs["user_agent"]
         )
-        self.assertEqual(2, call.kwargs["attempts"])
+        self.assertEqual(1, call.kwargs["attempts"])
+
+
+def refused(status: int = 504, *, pause: float | None = 10, body: str = "The server is probably Too Busy") -> DownloadError:
+    return DownloadError("refused", status, body, pause)
+
+
+def failed(status: int | None = 502) -> DownloadError:
+    return DownloadError("failed", status)
+
+
+class OthersDone:
+    """Stands in for the event: set during the wait with the given number, from 1."""
+
+    def __init__(self, set_at: int | None = None) -> None:
+        self.set_at = set_at
+        self.waits: list[float] = []
+
+    def wait(self, seconds: float) -> bool:
+        self.waits.append(seconds)
+        return self.is_set()
+
+    def is_set(self) -> bool:
+        return self.set_at is not None and len(self.waits) >= self.set_at
+
+
+class RepeatTest(unittest.TestCase):
+    def ask(self, *answers: DownloadError | None, others_done: Any = None) -> str:
+        """The answers in their order, None for success. Returns "done" or the message of the error."""
+        self.pauses: list[float] = []
+        with mock.patch.object(italy, "download", side_effect=list(answers)) as download:
+            try:
+                italy.download_file(Path("raw"), others_done, sleep=self.pauses.append)
+                result = "done"
+            except DownloadError as error:
+                result = str(error)
+        self.assertEqual(len(answers), download.call_count)
+        return result
+
+    def test_refusals_then_success(self) -> None:
+        with self.assertLogs("ev_price_data.osm", "INFO") as logs:
+            self.assertEqual("done", self.ask(refused(), refused(429, body=""), refused(pause=None), None))
+        self.assertEqual([10, 20, 30], self.pauses)
+        self.assertEqual(
+            "overpass.private.coffee/api/interpreter: retry in 10 s, status 504, refused, attempt 1",
+            logs.records[0].getMessage(),
+        )
+
+    def test_refusals_exhausted(self) -> None:
+        self.assertIn("(attempt 4)", self.ask(*[refused()] * 4))
+        self.assertEqual([10, 20, 30], self.pauses)
+
+    def test_requested_pause(self) -> None:
+        self.assertEqual("done", self.ask(refused(pause=45), None))
+        self.assertEqual([45], self.pauses)
+        self.ask(refused(pause=LONGEST_PAUSE_SECONDS + 1))
+        self.ask(failed(), refused(429, pause=LONGEST_PAUSE_SECONDS + 1))
+        self.assertEqual([10], self.pauses)
+
+    def test_other_failures_are_repeated_once(self) -> None:
+        for answer in (failed(), failed(None), failed(504)):
+            with self.subTest(status=answer.status):
+                self.assertEqual("done", self.ask(answer, None))
+                self.ask(answer, answer)
+                self.assertEqual([10], self.pauses)
+
+    def test_other_failure_among_refusals(self) -> None:
+        self.ask(refused(), failed(), refused(), failed(None))
+        self.assertEqual([10, 10, 20], self.pauses)
+        self.assertEqual("done", self.ask(failed(), refused(), refused(), refused(), None))
+        self.assertEqual([10, 10, 20, 30], self.pauses)
+
+    def test_client_errors_are_not_repeated(self) -> None:
+        self.ask(failed(400))
+        self.assertEqual([], self.pauses)
+
+    def test_patiently_for_an_hour(self) -> None:
+        others = OthersDone()
+        self.assertIn("(attempt 13)", self.ask(*[refused()] * 13, others_done=others))
+        self.assertEqual([10] * 12, self.pauses)
+        self.assertEqual([290] * 12, others.waits)
+
+    def test_patient_wait_ends_when_the_others_are_done(self) -> None:
+        for answer in (None, refused(), failed()):
+            with self.subTest(answer=answer):
+                others = OthersDone(set_at=2)
+                result = self.ask(refused(), refused(pause=40), answer, others_done=others)
+                self.assertEqual(answer is None, result == "done")
+                # The pause that the server asks for is kept all the same.
+                self.assertEqual([10, 40], self.pauses)
+                self.assertEqual([290, 260], others.waits)
+
+    def test_event_that_is_set_already(self) -> None:
+        others = threading.Event()
+        others.set()
+        for first in (refused(), failed()):
+            with self.subTest(first=first):
+                self.ask(first, refused(), others_done=others)
+                self.assertEqual([10], self.pauses)
 
 
 if __name__ == "__main__":

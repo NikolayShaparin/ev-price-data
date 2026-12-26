@@ -868,12 +868,16 @@ class KeepTest(unittest.TestCase):
                 # The sites of "direct" are also sites of "export".
                 self.assertEqual(12, self.index(output)["sites"])
 
-    def test_the_workflow_reads_each_source_in_exactly_one_build(self):
-        workflow = Path(__file__).parent.parent / ".github" / "workflows" / "daily.yml"
-        first, second = (set(names.split(",")) for names in re.findall(r"--keep (\S+)", workflow.read_text("utf-8")))
+    def test_the_workflow_reads_each_source_in_one_build_and_a_failed_italy_again(self):
+        workflow = (Path(__file__).parent.parent / ".github" / "workflows" / "daily.yml").read_text("utf-8")
+        first, again, second = (set(names.split(",")) for names in re.findall(r"--keep ([\w,]+)", workflow))
         every = {a.name for a in (*run.MAIN_ADAPTERS, run.SFOE_ADAPTER)}
         self.assertEqual({"ocpdb"}, first)
         self.assertEqual(every - first, second)
+        self.assertEqual(second - {"osm"}, again)
+        self.assertIn("FAILED: ${{ steps.first_build.outputs.failed_sources }}", workflow)
+        self.assertRegex(workflow, r'case " \$FAILED " in\s+\*" osm "\*\) args\+=\(--keep \S+ --patient osm\) ;;')
+        self.assertEqual(1, workflow.count("--patient "))
 
     def test_the_workflow_builds_a_second_time_only_if_something_was_kept(self):
         workflow = (Path(__file__).parent.parent / ".github" / "workflows" / "daily.yml").read_text("utf-8")
@@ -901,6 +905,100 @@ class KeepTest(unittest.TestCase):
         )
 
 
+class PatientTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.descriptions = {
+            **SOURCE_DESCRIPTIONS,
+            "direct": SourceDescription("Direct", "Direct Credit", Licence("CC0-1.0")),
+            "export": SourceDescription("Export", "Export Credit", Licence("ODbL-1.0")),
+        }
+        self.calls: list[object] = []
+
+    def patient_adapter(self, during) -> SourceAdapter:
+        """Named "export". `during` gets the event while it is read patiently."""
+        plain = _adapter("export", _points("export"))
+
+        def fetch(directory: Path, problems: Counter[str], now: datetime):
+            self.calls.append("plain")
+            return plain.fetch(directory, problems, now)
+
+        def patiently(directory: Path, problems: Counter[str], now: datetime, others_done: threading.Event):
+            self.calls.append(during(others_done))
+            return plain.fetch(directory, problems, now)
+
+        return SourceAdapter("export", fetch, fetch_patiently=patiently)
+
+    def run_with(self, *adapters: SourceAdapter, **kwargs):
+        with self.assertLogs("ev_price_data", "INFO"):
+            return run_pipeline(
+                self.root / "output",
+                self.root / "work",
+                now=NOW,
+                units_per_euro=UNITS_PER_EURO,
+                descriptions=self.descriptions,
+                main_adapters=adapters,
+                sfoe_adapter=None,
+                **kwargs,
+            )
+
+    def test_event_is_set_once_the_other_sources_are_read(self):
+        release = threading.Event()
+        waiting = threading.Event()
+        direct = _adapter("direct", _points("direct"))
+
+        def slow(directory: Path, problems: Counter[str], now: datetime):
+            self.assertTrue(release.wait(10))
+            return direct.fetch(directory, problems, now)
+
+        def during(others_done: threading.Event) -> tuple[bool, bool]:
+            before = others_done.is_set()
+            release.set()
+            return before, others_done.wait(10)
+
+        self.run_with(replace(direct, fetch=slow), self.patient_adapter(during), patient=("export",))
+        self.assertEqual([(False, True)], self.calls)
+
+    def test_a_failing_other_source_counts_as_read(self):
+        summary = self.run_with(
+            _failing_adapter("direct"), self.patient_adapter(lambda done: done.wait(10)), patient=("export",)
+        )
+        self.assertEqual([True], self.calls)
+        self.assertEqual("source failed", summary.source_reasons["direct"])
+
+    def test_event_is_set_at_once_without_other_sources(self):
+        self.run_with(self.patient_adapter(lambda done: done.wait(10)), patient=("export",))
+        self.assertEqual([True], self.calls)
+
+    def test_only_a_named_source_is_patient(self):
+        self.run_with(self.patient_adapter(threading.Event.is_set))
+        self.assertEqual(["plain"], self.calls)
+
+    def test_a_kept_source_is_not_read_patiently(self):
+        self.run_with(
+            _adapter("direct", _points("direct")),
+            self.patient_adapter(threading.Event.is_set),
+            keep=("export",),
+            patient=("export",),
+        )
+        self.assertEqual([], self.calls)
+
+    def test_italy_passes_the_event_to_its_download(self):
+        [adapter] = [a for a in run.MAIN_ADAPTERS if a.name == "osm"]
+        event = threading.Event()
+        with (
+            patch.object(run.italy, "download_file") as download_file,
+            patch.object(run.italy, "read_points", return_value=[]),
+            patch.object(run.italy, "data_time", return_value=NOW),
+        ):
+            assert adapter.fetch_patiently is not None
+            adapter.fetch_patiently(self.root, Counter(), NOW, event)
+            adapter.fetch(self.root, Counter(), NOW)
+        self.assertEqual([(self.root, event), (self.root, None)], [c.args for c in download_file.call_args_list])
+
+
 class MainTest(unittest.TestCase):
     def main(self, *arguments: str, **pipeline) -> tuple[int, str]:
         with (
@@ -913,9 +1011,23 @@ class MainTest(unittest.TestCase):
             return run.main(["--output", "unused", *arguments]), out.getvalue()
 
     def test_unknown_source_names_are_rejected_before_the_run(self):
-        for option in ("--accept-drop", "--sources", "--keep"):
+        for option in ("--accept-drop", "--sources", "--keep", "--patient"):
             with self.subTest(option), self.assertRaises(SystemExit):
                 self.main(option, "germany", side_effect=AssertionError("must not run"))
+
+    def test_only_sources_with_a_patient_way_of_reading_can_be_patient(self):
+        for name in ("ocpdb", "ndw", "sfoe"):
+            with self.subTest(name), self.assertRaises(SystemExit):
+                self.main("--patient", name, side_effect=AssertionError("must not run"))
+        passed = []
+
+        def pipeline(*_args, **kwargs):
+            passed.append(kwargs["patient"])
+            return run.RunSummary(Report(), None, 0, 0, {}, [])
+
+        self.main("--patient", "osm", side_effect=pipeline)
+        self.main(side_effect=pipeline)
+        self.assertEqual([{"osm"}, set()], passed)
 
     def test_kept_sources_are_passed_to_the_run(self):
         passed = []
@@ -940,8 +1052,13 @@ class MainTest(unittest.TestCase):
 
     def test_missing_sources_are_an_output_of_the_step_if_the_rest_is_published(self):
         for errors, reasons, expected in (
-            ([], {"ndw": "new result", "ocpdb": "kept", "sfoe": "kept"}, "kept_sources=ocpdb sfoe\n"),
-            ([], {"ocpdb": "first result"}, "kept_sources=\n"),
+            ([], {"ndw": "new result", "ocpdb": "kept", "sfoe": "kept"}, "kept_sources=ocpdb sfoe\nfailed_sources=\n"),
+            ([], {"ocpdb": "first result"}, "kept_sources=\nfailed_sources=\n"),
+            (
+                [],
+                {"ndw": "source failed", "osm": "source failed", "sfoe": "new result is empty"},
+                "kept_sources=\nfailed_sources=ndw osm\n",
+            ),
             (["bad"], {"ocpdb": "kept"}, ""),
         ):
             summary = run.RunSummary(Report(errors=errors), None, 0, 0, reasons, [], ["ocpdb", "osm"])

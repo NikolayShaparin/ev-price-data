@@ -1,21 +1,25 @@
 """Italy, San Marino and Vatican City: the charging stations of OpenStreetMap, without prices.
 
-One query to an Overpass API server per run, about 10,000 elements and 5 MB. Price tags are not
+One query to an Overpass API server, about 10,000 elements and 5 MB. Price tags are not
 read, so the points have no tariffs. OpenStreetMap has no live status either.
 """
 
+import itertools
 import json
+import logging
 import re
+import threading
+import time
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from .. import ocpi
-from ..download import download
+from ..download import LONGEST_PAUSE_SECONDS, DownloadError, download
 from ..model import ChargingPoint, Current
 from ..tesla import is_operated_by_tesla
 
@@ -25,8 +29,14 @@ SOURCE = "osm"
 # for it: if it fails, the history of this source is used.
 SERVER_URL = "https://overpass.private.coffee/api/interpreter"
 USER_AGENT = "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)"
-# The query is expensive for the server, so a failure is repeated only once.
-_ATTEMPTS = 2
+# A busy server refuses the query at once, without running it, so asking again costs it little. These are
+# the pauses in seconds after such refusals. Patiently, it is asked every 5 minutes for an hour.
+_PAUSES = (10, 20, 30)
+_PATIENT_PAUSES = (300,) * 12
+# After any other failure the server may have run the query, which is expensive for it, so such a
+# failure is repeated only once.
+_OTHER_PAUSE = 10
+_LOG = logging.getLogger(f"ev_price_data.{SOURCE}")
 _COUNTRIES = ("SM", "VA", "IT")
 # The answer does not say to which area an element belongs, so each area is followed by a count,
 # which separates the parts. It also shows that a part is complete.
@@ -70,12 +80,57 @@ class _Skip(Exception):
     """The element cannot be used, for the reason given."""
 
 
-def download_file(directory: Path) -> Path:
-    """Sends the query and returns the path of the answer. It is checked only when it is read."""
+def download_file(
+    directory: Path,
+    others_done: threading.Event | None = None,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Path:
+    """Sends the query and returns the path of the answer. It is checked only when it is read.
+
+    A server that is too busy is asked again after a pause. With `others_done`, it is asked patiently,
+    but only until that is set: then one last time.
+    """
     target = directory / "charging_stations.json"
     form = urlencode({"data": QUERY}).encode("ascii")
-    download(SERVER_URL, target, data=form, user_agent=USER_AGENT, attempts=_ATTEMPTS)
-    return target
+    address = urlsplit(SERVER_URL)
+    name = f"{address.hostname}{address.path}"
+    pauses = _PAUSES if others_done is None else _PATIENT_PAUSES
+    refusals, repeated, last = 0, False, False
+    for attempt in itertools.count(1):
+        try:
+            download(SERVER_URL, target, data=form, user_agent=USER_AGENT, attempts=1)
+            return target
+        except DownloadError as error:
+            problem = error.__cause__ or error
+            requested = error.requested_pause or 0
+            refused = error.status == 429 or (error.status == 504 and "too busy" in error.body.lower())
+            if refused:
+                give_up = refusals == len(pauses)
+            else:
+                give_up = repeated or (error.status is not None and error.status < 500)
+            if last or give_up or requested > LONGEST_PAUSE_SECONDS:
+                message = f"{SERVER_URL}: {problem} (attempt {attempt})"
+                raise DownloadError(message, error.status) from problem
+            if refused:
+                pause = max(pauses[refusals], requested)
+                refusals += 1
+            else:
+                pause = max(_OTHER_PAUSE, requested)
+                repeated = True
+            status = "none" if error.status is None else error.status
+            _LOG.info("%s: retry in %.0f s, status %s, %s, attempt %d", name, pause, status, problem, attempt)
+            if others_done is None or not refused:
+                sleep(pause)
+                last = others_done is not None and others_done.is_set()
+                continue
+            # The part of the pause that is kept even if the other sources are read.
+            least = max(_PAUSES[0], requested)
+            sleep(least)
+            last = others_done.wait(pause - least)
+            if last:
+                _LOG.info("%s: the other sources are read, asking one last time", name)
+    raise AssertionError("unreachable")
 
 
 def data_time(path: Path) -> datetime:

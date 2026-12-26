@@ -6,6 +6,8 @@ from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest import mock
+from urllib.error import HTTPError
 
 from ev_price_data.download import (
     ATTEMPTS,
@@ -108,6 +110,22 @@ class DownloadTest(unittest.TestCase):
         with self.assertRaises(DownloadError) as raised:
             self.download(*[(503, {}, b"")] * ATTEMPTS)
         self.assertEqual(503, raised.exception.status)
+
+    def test_body_and_requested_pause_of_the_last_answer_are_reported(self):
+        for answers, expected in (
+            ([(504, {"Retry-After": "10"}, b"too busy " + b"x" * 10000)], ("too busy " + "x" * 4087, 10)),
+            ([(404, {}, b"gone")], ("gone", None)),
+            ([(503, {"Retry-After": "7"}, b"first"), (503, {}, b"")], ("", None)),
+        ):
+            with self.subTest(expected[1]), self.assertRaises(DownloadError) as raised:
+                self.download(*answers, attempts=len(answers))
+            self.assertEqual(expected, (raised.exception.body, raised.exception.requested_pause))
+
+    def test_body_that_cannot_be_read_is_empty(self):
+        broken = mock.patch.object(HTTPError, "read", create=True, side_effect=ConnectionResetError)
+        with broken, self.assertRaises(DownloadError) as raised:
+            self.download((503, {}, b"body"), attempts=1)
+        self.assertEqual((503, ""), (raised.exception.status, raised.exception.body))
 
     def test_form_and_own_user_agent_are_sent_again(self):
         self.download((503, {}, b""), COMPLETE, data=b"data=query", user_agent="own/1.0")

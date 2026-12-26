@@ -19,16 +19,23 @@ run the query, which can take as long as the time limit stated in the query."""
 ATTEMPTS = 4
 LONGEST_PAUSE_SECONDS = 300
 _CHUNK = 1 << 20
+_ERROR_BYTES = 4096
 _LOG = logging.getLogger("ev_price_data.download")
 
 
 class DownloadError(Exception):
     """The file could not be downloaded, even after repeating the request."""
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, status: int | None = None, body: str = "", requested_pause: float | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
         """The status of the server's last answer, None if there was none."""
+        self.body = body
+        """The beginning of the body of that answer, empty if there is none."""
+        self.requested_pause = requested_pause
+        """The pause in seconds that the server asked for in that answer, None if it asked for none."""
 
 
 def download(
@@ -59,13 +66,13 @@ def download(
                 headers = _fetch(Request(url, data, {"User-Agent": user_agent}), part)
             # An HTTPError is an OSError as well, so it has to come first.
             except HTTPError as error:
-                error.close()
-                pause = _requested_pause(error.headers.get("Retry-After"))
+                body = _error_body(error)
+                pause = requested = _requested_pause(error.headers.get("Retry-After"))
                 if error.code != 429 and error.code < 500:
-                    raise DownloadError(f"{url}: status {error.code}", error.code) from error
+                    raise DownloadError(f"{url}: status {error.code}", error.code, body, requested) from error
                 problem: Exception = error
             except (OSError, HTTPException) as error:
-                pause, problem = None, error
+                pause, requested, body, problem = None, None, "", error
             else:
                 part.replace(target)
                 megabytes = target.stat().st_size / 1e6
@@ -75,12 +82,22 @@ def download(
                 pause = 5 * 2 ** (attempt - 1)
             if attempt == attempts or pause > LONGEST_PAUSE_SECONDS:
                 status = problem.code if isinstance(problem, HTTPError) else None
-                raise DownloadError(f"{url}: {problem} (attempt {attempt})", status) from problem
+                raise DownloadError(f"{url}: {problem} (attempt {attempt})", status, body, requested) from problem
             status = problem.code if isinstance(problem, HTTPError) else "none"
             _LOG.info("%s: retry in %.0f s, status %s, %s", name, pause, status, problem)
             sleep(pause)
     finally:
         part.unlink(missing_ok=True)
+
+
+def _error_body(error: HTTPError) -> str:
+    """The beginning of the body of an error answer, which is closed. Empty if it cannot be read."""
+    try:
+        return error.read(_ERROR_BYTES).decode("utf-8", errors="replace")
+    except (OSError, HTTPException, ValueError):
+        return ""
+    finally:
+        error.close()
 
 
 def _fetch(request: Request, target: Path) -> Message:

@@ -14,6 +14,9 @@ The sources of a dataset are read at the same time, and their results are proces
 A kept source is not read: its last good result is used. So the daily workflow can publish all other
 countries first, and Germany, which takes hours, in a second run. A source without a usable history
 is read after all if something of it is published, as keeping it would lose that.
+
+A source can have a patient way of reading, which waits longer for a busy server, but not once all
+other sources of its dataset are read.
 """
 
 import argparse
@@ -229,6 +232,10 @@ class SourceAdapter:
     """Applies the source's own rules, as they are today, to points of an earlier run. Must be idempotent."""
     warn_about: str | None = None
     """Problems that contain this text are shown as a warning."""
+    fetch_patiently: (
+        Callable[[Path, Counter[str], datetime, threading.Event], tuple[list[ChargingPoint], datetime]] | None
+    ) = None
+    """Like `fetch`, but waits longer for a busy server, until the event is set."""
 
 
 def _fetch_france(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -251,8 +258,10 @@ def _fetch_belgium(directory: Path, problems: Counter[str], _now: datetime) -> t
     return list(belgium.read_points(ndjson_paths, problems)), belgium.data_time(index_path)
 
 
-def _fetch_italy(directory: Path, problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
-    data_file = italy.download_file(directory)
+def _fetch_italy(
+    directory: Path, problems: Counter[str], _now: datetime, others_done: threading.Event | None = None
+) -> tuple[list[ChargingPoint], datetime]:
+    data_file = italy.download_file(directory, others_done)
     return list(italy.read_points(data_file, problems)), italy.data_time(data_file)
 
 
@@ -273,7 +282,7 @@ MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
         warn_about=germany.DIFFERS_FROM_CONFIRMED,
     ),
     SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
-    SourceAdapter("osm", _fetch_italy, is_register=True),
+    SourceAdapter("osm", _fetch_italy, is_register=True, fetch_patiently=_fetch_italy),
 )
 SFOE_ADAPTER = SourceAdapter("sfoe", _fetch_switzerland)
 
@@ -338,11 +347,13 @@ def run_pipeline(
     previous_url: str | None = None,
     accept_drop: Collection[str] = (),
     keep: Collection[str] = (),
+    patient: Collection[str] = (),
 ) -> RunSummary:
     """Runs the complete daily build into `output` (which must be empty or not exist yet).
 
     The sources named in `keep` are not read, their last good result is used. One of which the
-    published state lists something, but has no usable history, is read all the same.
+    published state lists something, but has no usable history, is read all the same. Those named in
+    `patient` are read patiently, if they are read and have such a way.
     """
     run_time = now or datetime.now(UTC)
     if run_time.tzinfo is None:
@@ -400,6 +411,7 @@ def run_pipeline(
         optional=False,
         accept_drop=accept_drop,
         keep=kept,
+        patient=patient,
         source_reasons=source_reasons,
         warnings=warnings,
     )
@@ -428,6 +440,7 @@ def run_pipeline(
                     optional=True,
                     accept_drop=accept_drop,
                     keep=kept,
+                    patient=patient,
                     source_reasons=source_reasons,
                     warnings=warnings,
                 )
@@ -607,16 +620,27 @@ def _kept_sources(
 
 
 def _fetch_source(
-    adapter: SourceAdapter, directory: Path, now: datetime, units_per_euro: Mapping[str, Decimal]
+    adapter: SourceAdapter,
+    directory: Path,
+    now: datetime,
+    units_per_euro: Mapping[str, Decimal],
+    others_done: threading.Event | None,
 ) -> _Fetched:
-    """Reads, filters and counts one source. Runs in a thread of its own."""
+    """Reads, filters and counts one source. Runs in a thread of its own.
+
+    With `others_done`, it is read patiently.
+    """
     threading.current_thread().name = adapter.name
     log = _source_log(adapter.name)
     log.info("reading started", extra={"state": "running"})
     started = time.monotonic()
     fetched = _Fetched()
     try:
-        raw_points, data_time = adapter.fetch(directory, fetched.problems, now)
+        if others_done is None:
+            raw_points, data_time = adapter.fetch(directory, fetched.problems, now)
+        else:
+            assert adapter.fetch_patiently is not None
+            raw_points, data_time = adapter.fetch_patiently(directory, fetched.problems, now, others_done)
         filtered = list(without_tesla(raw_points, fetched.problems))
         counts = _count_source(filtered, now, units_per_euro)
         fetched.result = Result(tuple(filtered), data_time, now, counts)
@@ -652,6 +676,19 @@ def _in_background[T](function: Callable[..., T], *args: Any) -> Future[T]:
     return future
 
 
+def _set_when_done(event: threading.Event, futures: Sequence[Future[Any]]) -> None:
+    """Sets the event as soon as all futures have ended, at once if there are none."""
+
+    def ended(_: object) -> None:
+        if all(future.done() for future in futures):
+            event.set()
+
+    if not futures:
+        event.set()
+    for future in futures:
+        future.add_done_callback(ended)
+
+
 def _build_dataset(
     *,
     output: Path,
@@ -665,6 +702,7 @@ def _build_dataset(
     optional: bool,
     accept_drop: Collection[str],
     keep: Collection[str],
+    patient: Collection[str],
     source_reasons: dict[str, str],
     warnings: list[str],
 ) -> _Built:
@@ -688,10 +726,21 @@ def _build_dataset(
         directory.mkdir(parents=True, exist_ok=True)
     # Reading is mostly waiting for servers, so all sources are read at the same time. The results are
     # processed in the order of the adapters, so that the output does not depend on which ends first.
+    others_done = {
+        adapter.name: threading.Event()
+        for adapter in adapters
+        if adapter.name in patient and adapter.name not in keep and adapter.fetch_patiently is not None
+    }
     futures = [
-        None if adapter.name in keep else _in_background(_fetch_source, adapter, directory, now, limits.units_per_euro)
+        None
+        if adapter.name in keep
+        else _in_background(
+            _fetch_source, adapter, directory, now, limits.units_per_euro, others_done.get(adapter.name)
+        )
         for adapter, directory in zip(adapters, directories)
     ]
+    for name, event in others_done.items():
+        _set_when_done(event, [f for a, f in zip(adapters, futures) if f is not None and a.name != name])
     for adapter, future in zip(adapters, futures):
         kept = future is None
         fetched = _Fetched() if future is None else future.result()
@@ -924,6 +973,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         " A name that --sources leaves out is ignored.",
     )
     parser.add_argument(
+        "--patient",
+        default="",
+        help="Comma-separated source names that wait longer for a busy server, while others are read.",
+    )
+    parser.add_argument(
         "--progress-check",
         action="store_true",
         help=f"Publish the progress as the check run '{progress.CHECK_NAME}' of a GitHub Actions run.",
@@ -934,6 +988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for option, value, allowed in (
         ("--sources", args.sources, names),
         ("--keep", args.keep, names),
+        ("--patient", args.patient, [a.name for a in (*MAIN_ADAPTERS, SFOE_ADAPTER) if a.fetch_patiently]),
         ("--accept-drop", args.accept_drop, ["all", *names]),
     ):
         if unknown := _parse_names(value) - set(allowed):
@@ -966,6 +1021,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             previous_url=args.previous_url,
             accept_drop=accept_drop,
             keep=_parse_names(args.keep),
+            patient=_parse_names(args.patient),
         )
 
     def publish() -> int:
@@ -996,6 +1052,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # Without any, the workflow needs no second build.
                 kept = (name for name, reason in summary.source_reasons.items() if reason == Reason.KEPT)
                 file.write(f"kept_sources={' '.join(kept)}\n")
+                # Also those whose history stands in. The second build reads Italy again if it is one.
+                failed = (name for name, reason in summary.source_reasons.items() if reason == Reason.FAILED)
+                file.write(f"failed_sources={' '.join(failed)}\n")
 
         return 1 if summary.report.errors else 0
 

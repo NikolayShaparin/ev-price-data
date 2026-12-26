@@ -43,8 +43,9 @@ jobs:
         run: python -B -m unittest
 
       # Germany can take hours, so all other countries are published first, with the German data of the
-      # last run. The second build then reads Germany and keeps everything else. The first one reads
-      # Germany as well if its history is unusable, and then there is no second one.
+      # last run. The second build then reads Germany and keeps everything else, except Italy if the
+      # first one could not read it: that is asked again, patiently while Germany is read. The first one
+      # reads Germany as well if its history is unusable, and then there is no second one.
       - name: Build and validate the first publication
         id: first_build
         env:
@@ -78,10 +79,15 @@ jobs:
         if: ${{ steps.first_build.outputs.kept_sources != '' }}
         env:
           ACCEPT_DROP: ${{ inputs.accept_drop }}
+          FAILED: ${{ steps.first_build.outputs.failed_sources }}
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
         run: |
-          args=(--output public --previous-dir public-first --keep qualicharge,ndw,charging_export,osm,sfoe --progress-check)
+          args=(--output public --previous-dir public-first --progress-check)
+          case " $FAILED " in
+            *" osm "*) args+=(--keep qualicharge,ndw,charging_export,sfoe --patient osm) ;;
+            *) args+=(--keep qualicharge,ndw,charging_export,osm,sfoe) ;;
+          esac
           if [ -n "$ACCEPT_DROP" ]; then
             args+=(--accept-drop "$ACCEPT_DROP")
           fi
