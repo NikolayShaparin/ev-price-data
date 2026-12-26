@@ -341,7 +341,7 @@ def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -
 
 # Ordered by preference: direct official sources come before the third-party exports and the registers.
 MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
-    SourceAdapter("qualicharge", _fetch_france),
+    SourceAdapter("qualicharge", _fetch_france, current_rules=france.with_current_rules),
     SourceAdapter("ndw", _fetch_netherlands),
     SourceAdapter(
         "ocpdb",

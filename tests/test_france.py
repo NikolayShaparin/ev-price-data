@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -22,7 +23,7 @@ from ev_price_data.model import (
     Tax,
 )
 from ev_price_data.prices import price_of
-from ev_price_data.sources.france import read_points
+from ev_price_data.sources.france import read_points, with_current_rules
 
 NOW = datetime(2026, 7, 1, 12, tzinfo=UTC)
 ID = "FRABCE1"
@@ -470,6 +471,153 @@ class UnmarkedTariffTest(FranceTest):
         rows = self.row(0.4, type=None), self.row(0.5)
         self.assertIsNotNone(self.prices(*rows, **other))
         self.assertIsNone(self.prices(*rows, **(other | {"nom_operateur": "EXEMPLE"})))
+
+
+PARIS = ZoneInfo("Europe/Paris")
+NEW_YEAR = datetime(2027, 1, 1, tzinfo=PARIS)
+EBORN = "FREBNE1"
+MINIMUM = PriceComponent(ComponentKind.MINIMUM, Decimal("0.50"), tax=Tax.GROSS)
+# The amounts without VAT that the source states.
+OLD_SLOW, OLD_MEDIUM, FAST = 0.30916667, 0.42, 0.5416667
+
+
+class EbornTest(FranceTest):
+    def eborn(self, price: float = OLD_SLOW, power: str = "22", **fields: Any) -> ChargingPoint:
+        row = tariff_row(element(energy(price)), ids=(EBORN,), **fields)
+        return self.point(row, id_pdc_itinerance=EBORN, puissance_nominale=power)
+
+    def energy_price(self, point: ChargingPoint, moment: datetime = NOW) -> Decimal | None:
+        tariff = price_of(point, moment, {})
+        if tariff is None:
+            return None
+        [price] = tariff.prices
+        return price.price
+
+    def test_older_price_up_to_25_kw(self):
+        for power in ("3.7", "25"):
+            self.assertEqual(Decimal("0.433"), self.energy_price(self.eborn(power=power)), power)
+
+    def test_older_price_above_25_kw_or_at_unknown_power(self):
+        for power in ("30", "33", ""):
+            self.assertIsNone(self.energy_price(self.eborn(power=power)), power)
+        self.assertEqual(1, self.problems["point: price of eborn of 0.371 EUR/kWh unknown above 25 kW"])
+
+    def test_older_medium_price_at_any_power(self):
+        for power in ("22", "50", ""):
+            self.assertEqual(Decimal("0.573"), self.energy_price(self.eborn(OLD_MEDIUM, power)), power)
+
+    def test_other_amounts_stay(self):
+        self.assertEqual(Decimal("0.6500"), self.energy_price(self.eborn(FAST, "120")))
+        self.assertEqual(Decimal("0.3720"), self.energy_price(self.eborn(0.31)))
+
+    def test_minimum_per_session(self):
+        point = self.eborn()
+        self.assertIn(MINIMUM, point.tariffs[0].components)
+        fees = price_of(point, NOW, {}).fees
+        self.assertEqual([(ComponentKind.MINIMUM, Decimal("0.5"))], [(f.kind, f.price) for f in fees])
+
+    def test_minimum_of_the_source_stays(self):
+        point = self.eborn(min_price={"excl_vat": 1, "incl_vat": 1.2})
+        minimums = [c.price for c in point.tariffs[0].components if c.kind is ComponentKind.MINIMUM]
+        self.assertEqual([Decimal("1.2")], minimums)
+
+    def test_free_charging_has_no_minimum(self):
+        self.assertNotIn(MINIMUM, self.eborn(0).tariffs[0].components)
+
+    def test_older_price_is_unknown_from_new_year_in_local_time(self):
+        for price, power in ((OLD_SLOW, "22"), (OLD_MEDIUM, "50"), (FAST, "120")):
+            point = self.eborn(price, power)
+            self.assertIsNotNone(price_of(point, datetime(2026, 12, 31, 22, 59, tzinfo=UTC), {}))
+            self.assertIsNone(price_of(point, datetime(2026, 12, 31, 23, tzinfo=UTC), {}))
+        self.assertEqual(NEW_YEAR, price_of(point, NOW, {}).prices[0].window.valid_until)
+
+    def test_tariff_updated_after_new_year_is_used_as_stated(self):
+        point = self.eborn(0.4, start="2027-01-02")
+        later = datetime(2027, 2, 1, tzinfo=UTC)
+        self.assertEqual(Decimal("0.4800"), self.energy_price(point, later))
+        self.assertIsNone(point.tariffs[0].valid_until)
+        self.assertIn(MINIMUM, point.tariffs[0].components)
+
+    def test_older_price_published_again_after_new_year_is_unknown(self):
+        for price, power in ((OLD_SLOW, "22"), (OLD_MEDIUM, "50")):
+            point = self.eborn(price, power, start="2027-01-02")
+            self.assertIsNone(price_of(point, datetime(2027, 2, 1, tzinfo=UTC), {}), price)
+            self.assertEqual(1, self.problems["point: older price of eborn in a tariff updated from 2027-01-01 unknown"])
+            problems: Counter[str] = Counter()
+            self.assertEqual([point], list(with_current_rules([point], problems)))
+            self.assertFalse(problems)
+
+    def test_minimum_of_zero_is_replaced(self):
+        point = self.eborn(min_price={"excl_vat": 0, "incl_vat": 0})
+        minimums = [c for c in point.tariffs[0].components if c.kind is ComponentKind.MINIMUM]
+        self.assertEqual([MINIMUM], minimums)
+        self.assertEqual(Decimal("0.433"), self.energy_price(point))
+        problems: Counter[str] = Counter()
+        self.assertEqual([point], list(with_current_rules([point], problems)))
+        self.assertFalse(problems)
+
+    def test_unreadable_minimum_keeps_the_price_unknown(self):
+        point = self.eborn(min_price={"excl_vat": "x"})
+        self.assertEqual([None], [c.price for c in point.tariffs[0].components if c.kind is ComponentKind.MINIMUM])
+        self.assertIsNone(self.energy_price(point))
+        self.assertEqual([point], list(with_current_rules([point], Counter())))
+
+    def test_new_year_of_the_update_is_that_of_paris(self):
+        row = tariff_row(element(energy(FAST)), ids=(EBORN,), last_updated="2026-12-31T23:00:00Z")
+        row["start"] = "2026-12-31 23:00:00+00:00"
+        self.assertIsNone(self.point(row, id_pdc_itinerance=EBORN).tariffs[0].valid_until)
+        row = tariff_row(element(energy(FAST)), ids=(EBORN,), last_updated="2026-12-31T22:59:00Z")
+        row["start"] = "2026-12-31 22:59:00+00:00"
+        self.assertEqual(NEW_YEAR, self.point(row, id_pdc_itinerance=EBORN).tariffs[0].valid_until)
+
+    def test_price_announced_before_new_year_keeps_the_current_one_until_then(self):
+        rows = [
+            tariff_row(element(energy(OLD_SLOW)), ids=(EBORN,)),
+            tariff_row(element(energy(0.5)), ids=(EBORN,), start="2027-01-01", last_updated="2026-12-20T00:00:00Z"),
+        ]
+        point = self.point(*rows, id_pdc_itinerance=EBORN, puissance_nominale="22")
+        self.assertEqual(Decimal("0.433"), self.energy_price(point))
+        self.assertIsNone(price_of(point, datetime(2027, 1, 2, tzinfo=UTC), {}))
+
+    def test_points_of_an_earlier_run(self):
+        for price, power in ((OLD_SLOW, "22"), (OLD_SLOW, "33"), (OLD_MEDIUM, "50"), (FAST, "120")):
+            fresh = self.eborn(price, power)
+            as_stated = self.point(tariff_row(element(energy(price))), puissance_nominale=power)
+            stored = replace(fresh, tariffs=as_stated.tariffs)
+            problems: Counter[str] = Counter()
+            [once] = with_current_rules([stored], problems)
+            self.assertEqual(fresh, once)
+            self.assertTrue(problems)
+            problems.clear()
+            self.assertEqual([once], list(with_current_rules([once], problems)))
+            self.assertFalse(problems)
+
+    def test_another_operator(self):
+        rows = [tariff_row(element(energy(OLD_SLOW)))]
+        point = self.point(*rows, nom_operateur="EASYCHARGE", puissance_nominale="22")
+        self.assertEqual(Decimal("0.3710"), self.energy_price(point))
+        self.assertIsNone(point.tariffs[0].valid_until)
+        self.assertNotIn(MINIMUM, point.tariffs[0].components)
+
+
+class PlenitudeTest(FranceTest):
+    def test_price_is_unknown(self):
+        row = tariff_row(element(energy(0.46)), ids=("FRPLNE1",))
+        point = self.point(row, id_pdc_itinerance="FRPLNE1")
+        self.assertEqual((), point.tariffs)
+        self.assertEqual([1], [n for reason, n in self.problems.items() if "Plenitude" in reason])
+
+    def test_points_of_an_earlier_run(self):
+        stored = replace(self.point(tariff_row(element(energy(0.46)))), point_id="FRPLNE1", evse_id="FRPLNE1")
+        problems: Counter[str] = Counter()
+        [once] = with_current_rules([stored], problems)
+        self.assertEqual((), once.tariffs)
+        self.assertEqual([once], list(with_current_rules([once], problems)))
+        self.assertEqual(1, problems.total())
+
+    def test_plenitude_elsewhere_is_not_affected(self):
+        stored = replace(self.point(tariff_row(element(energy(0.46)))), point_id="ITPLNE1", evse_id="IT*PLN*E1")
+        self.assertEqual([stored], list(with_current_rules([stored], Counter())))
 
 
 if __name__ == "__main__":

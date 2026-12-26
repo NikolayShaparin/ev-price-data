@@ -28,6 +28,7 @@ from ..model import (
     TariffUse,
     Tax,
 )
+from ..vat import including_vat, reading_of_unlabelled
 
 SOURCE = "qualicharge"
 # These addresses stay the same when the files are replaced; they redirect to the current file.
@@ -73,6 +74,25 @@ _REPEATS_WITHOUT_CHANGE = {
 }
 """Operators, by the party of the tariff, for which it is proven that publishing a tariff again without a change
 does not put its fees in force again. The proof does not extend to prices per kWh."""
+
+# Operators are recognised by the start of the EVSE ID in the form of `ChargingPoint.matching_id`.
+_EBORN = "FREBN"
+_PLENITUDE = "FRPLN"
+"""Plenitude On The Road. Its terms list a fee for parking and its website a higher price per kWh after 60 minutes,
+but the source states a fee of 0 and no later price (https://www.eniplenitude.fr/mobilite-electrique/tarifs)."""
+
+# eborn, as published at https://eborn.fr/tarifs/ for paying without a subscription, in EUR with VAT, read on
+# 2026-12-26. The source still states two older prices per kWh.
+_EBORN_OLD_SLOW_PRICE = Decimal("0.371")
+_EBORN_SLOW_PRICE = Decimal("0.433")
+_EBORN_SLOW_UP_TO_KW = 25
+_EBORN_OLD_MEDIUM_PRICE = Decimal("0.504")
+_EBORN_MEDIUM_PRICE = Decimal("0.573")
+# From its terms of use, which the source lacks. They also say that all prices are indexed on every 1 January.
+_EBORN_MINIMUM = PriceComponent(ComponentKind.MINIMUM, Decimal("0.50"), tax=Tax.GROSS)
+_EBORN_NEXT_INDEXATION = date(2027, 1, 1)
+_PRECISION = Decimal("0.0001")
+
 
 class _Skip(Exception):
     """The point cannot be used, for the reason given."""
@@ -121,7 +141,99 @@ def read_points(points: Path, tariffs: Path, problems: Counter[str]) -> Iterator
         assert point.point_id is not None
         seen.add(point.point_id)
         result.append(point)
-    yield from _without_doubtful_unmarked(result)
+    yield from with_current_rules(_without_doubtful_unmarked(result), problems)
+
+
+def with_current_rules(points: Iterable[ChargingPoint], problems: Counter[str]) -> Iterator[ChargingPoint]:
+    """Points with the prices for which the source is known to be wrong or incomplete corrected or unknown.
+
+    Applying the rules again changes nothing, so they also apply to points of an earlier run.
+    """
+    for point in points:
+        operator_id = point.matching_id or ""
+        if operator_id.startswith(_PLENITUDE) and point.tariffs:
+            problems["point: price of Plenitude unknown, the source lacks its parking fee and later price"] += 1
+            point = replace(point, tariffs=())
+        elif operator_id.startswith(_EBORN):
+            point = _with_eborn_rules(point, problems)
+        yield point
+
+
+def _with_eborn_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
+    """The point with the current prices of eborn, its minimum per session and the end of the older prices.
+
+    A tariff last updated before the next indexation is valid only until then. A later one is used as stated,
+    except for the older prices: the source may have published the unchanged tariff again.
+    """
+    # A limit and not a check of today's date, because an earlier result can be published later.
+    indexation = datetime.combine(_EBORN_NEXT_INDEXATION, time(), ZoneInfo(point.time_zone))
+    reasons: set[str] = set()
+    tariffs = []
+    for tariff in point.tariffs:
+        # The start of a tariff is never before its last update, but it can be after it. The time of the point
+        # is the last update of its newest tariffs.
+        is_old = any(moment is None or moment < indexation for moment in (tariff.valid_from, point.updated))
+        tariff = _with_eborn_prices(point, tariff, is_old, reasons)
+        if is_old:
+            if tariff.valid_from is not None and tariff.valid_from >= indexation:
+                # Ending it before its start would make the earlier prices unknown too.
+                changed = _without_energy_prices(tariff)
+            else:
+                end = min(tariff.valid_until or indexation, indexation)
+                changed = replace(tariff, valid_until=end)
+            if changed != tariff:
+                reasons.add(f"point: price of eborn from before {_EBORN_NEXT_INDEXATION} ends on that day")
+                tariff = changed
+        # A minimum of 0 stands for a missing one. One with an unknown price stays, and so does the doubt.
+        has_minimum = any(c.kind is ComponentKind.MINIMUM and c.price != 0 for c in tariff.components)
+        if not has_minimum and any(c.price for c in tariff.components):
+            reasons.add(f"point: minimum of eborn of {_EBORN_MINIMUM.price} EUR per session added")
+            others = (c for c in tariff.components if c.kind is not ComponentKind.MINIMUM)
+            tariff = replace(tariff, components=(*others, _EBORN_MINIMUM))
+        tariffs.append(tariff)
+    problems.update(reasons)
+    return replace(point, tariffs=tuple(tariffs))
+
+
+def _with_eborn_prices(point: ChargingPoint, tariff: RawTariff, is_old: bool, reasons: set[str]) -> RawTariff:
+    """The tariff with each older price per kWh replaced by the current one, or unknown where that is not certain.
+
+    In a tariff that is not old, the current price is never certain.
+    """
+    unlabelled = reading_of_unlabelled(point.source, point.sub_source, point.party, point.operator)
+    components = []
+    for c in tariff.components:
+        amount = None
+        if c.kind is ComponentKind.ENERGY and c.price is not None:
+            amount = including_vat(c.price, c.tax or tariff.tax, c.vat_percent, point.country, unlabelled)
+        # The source states amounts without VAT, so the amount with VAT is compared as it would be published.
+        rounded = None if amount is None else amount.quantize(_PRECISION)
+        if not is_old and rounded in (_EBORN_OLD_SLOW_PRICE, _EBORN_OLD_MEDIUM_PRICE):
+            reasons.add(f"point: older price of eborn in a tariff updated from {_EBORN_NEXT_INDEXATION} unknown")
+            c = replace(c, price=None)
+        elif rounded == _EBORN_OLD_SLOW_PRICE:
+            if point.power_kw is not None and point.power_kw <= _EBORN_SLOW_UP_TO_KW:
+                reasons.add(_replaced(_EBORN_OLD_SLOW_PRICE, _EBORN_SLOW_PRICE))
+                c = replace(c, price=_EBORN_SLOW_PRICE, tax=Tax.GROSS, vat_percent=None)
+            else:
+                reasons.add(
+                    f"point: price of eborn of {_EBORN_OLD_SLOW_PRICE} EUR/kWh unknown above {_EBORN_SLOW_UP_TO_KW} kW"
+                )
+                c = replace(c, price=None)
+        elif rounded == _EBORN_OLD_MEDIUM_PRICE:
+            reasons.add(_replaced(_EBORN_OLD_MEDIUM_PRICE, _EBORN_MEDIUM_PRICE))
+            c = replace(c, price=_EBORN_MEDIUM_PRICE, tax=Tax.GROSS, vat_percent=None)
+        components.append(c)
+    return replace(tariff, components=tuple(components))
+
+
+def _replaced(old: Decimal, new: Decimal) -> str:
+    return f"point: price of eborn of {old} EUR/kWh replaced by {new}"
+
+
+def _without_energy_prices(tariff: RawTariff) -> RawTariff:
+    components = tuple(replace(c, price=None) if c.kind is ComponentKind.ENERGY else c for c in tariff.components)
+    return replace(tariff, components=components)
 
 
 def _rows(path: Path) -> Iterator[dict[str, str]]:

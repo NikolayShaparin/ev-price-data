@@ -1241,6 +1241,7 @@ class GermanSourcesTest(_BuildTest):
         self.assertEqual("bnetza", names[-1])
         self.assertEqual(run.germany_export.ALLOWED_CPOS, self.real["charging_export_de"].sub_sources)
         self.assertIs(run.germany_export.with_current_rules, self.real["charging_export_de"].current_rules)
+        self.assertIs(run.france.with_current_rules, self.real["qualicharge"].current_rules)
         self.assertEqual(
             {"bnetza"}, {a.name for a in run.MAIN_ADAPTERS if a.covered_by_unpriced and a.is_register}
         )
