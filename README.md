@@ -73,6 +73,7 @@ Every source that is missing, reused or expired is shown as a warning of the wor
 - **Energy steps**: rounding the energy up in steps of up to 1 kWh is ignored. A larger step makes the price unknown.
 - **Limit of 24 hours**: a price per kWh that is limited to the first 24 hours of a session or longer counts as unlimited.
 - **Fee of 0 before a later fee**: some operators list 0 from the start of the session and then a fee from a later minute. The 0 ends where that fee starts.
+- **Fee of 0 after a later-starting fee (Germany)**: where a fee per minute is followed by a 0 from a later minute, the source does not say whether the fee stops there. It is published as continuing, so the cost shown can be higher than the real one, but not lower. A 0 from the same minute as the fee, or fees of different amounts, leave the price unknown.
 - **VAT by operator**: how amounts without a label are read, and where an operator's amounts are not read as its source's format defines them, is decided per operator in the tables below.
 - **Approximate prices**: at a point of a listed operator, the price is marked as approximate unless an ad-hoc tariff is valid. All other rules apply unchanged.
 

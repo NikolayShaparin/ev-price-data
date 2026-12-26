@@ -512,6 +512,7 @@ def _point(
 
 def _with_price_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
     """The point without a price that cannot be trusted. Applying the rules again changes nothing."""
+    point = replace(point, tariffs=tuple(_with_continuing_fees(t) for t in point.tariffs))
     if point.sub_source == _CONFIRMED_SUB_SOURCE:
         return _with_confirmed_price(point, problems)
     trusted = True
@@ -548,6 +549,36 @@ def _states(point: ChargingPoint, tariff: RawTariff, price: Decimal) -> bool:
         return False
     amounts = (_with_vat(point, tariff, c) for c in tariff.components if c.kind is ComponentKind.ENERGY)
     return any(amount is not None and abs(amount - price) < _ROUNDING for amount in amounts)
+
+
+def _with_continuing_fees(tariff: RawTariff) -> RawTariff:
+    """The tariff without the fees of 0 that are listed after a paid fee of the same kind and start later.
+
+    Such a 0 may be where the fee stops, which the source does not say. The fee is taken to continue, so that
+    a session is never announced as cheaper than it is. A 0 from the same minute as the fee stays, as do
+    fees of different amounts and fees with further conditions: their price stays unknown.
+    """
+    removed: set[int] = set()
+    for kind in (ComponentKind.CHARGING, ComponentKind.IDLE):
+        components = [(i, c) for i, c in enumerate(tariff.components) if c.kind is kind]
+        paid = [(i, c) for i, c in components if c.price]
+        if len({(c.price, c.step_seconds) for _, c in paid}) != 1 or not all(_starts_only(c) for _, c in paid):
+            continue
+        removed.update(
+            index
+            for index, zero in components
+            if zero.price == 0
+            and _starts_only(zero)
+            and any(i < index and c.conditions.from_minute < zero.conditions.from_minute for i, c in paid)
+        )
+    if not removed:
+        return tariff
+    return replace(tariff, components=tuple(c for i, c in enumerate(tariff.components) if i not in removed))
+
+
+def _starts_only(component: PriceComponent) -> bool:
+    """Whether the only condition is the minute of the session from which the component applies."""
+    return component.conditions == Conditions(from_minute=component.conditions.from_minute)
 
 
 def _with_confirmed_price(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:

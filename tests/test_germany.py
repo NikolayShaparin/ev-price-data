@@ -530,6 +530,85 @@ class GermanyTest(unittest.TestCase):
         fee = {"price_components": [component(6.0, kind="TIME")], "restrictions": {"min_duration": 3600}}
         self.assertEqual(self.priced(0.64, "Allego", more=(fee,)), Decimal("0.7616"))
 
+    def fees_of(
+        self, *steps: tuple[float, int], source: str = "datex2_chargecloud", **restrictions: Any
+    ) -> list[tuple[Decimal, int]] | None:
+        """Price per minute and first minute of the fees published for these (EUR per hour, from minute) steps.
+
+        `restrictions` apply to the steps from a later minute than 0. None if the price is unknown.
+        """
+        elements = [{"price_components": [component(0.5, tax_included=True)]}]
+        for hourly, minute in steps:
+            limits = {"min_duration": minute * 60} | restrictions if minute else {}
+            elements.append(
+                {"price_components": [component(hourly, kind="TIME", tax_included=True)], "restrictions": limits}
+            )
+        [point] = self.read(
+            tariffs=[tariff("1", source, elements=elements)],
+            associations=[association("1", source, "1001")],
+            locations={source: [location("L1", source)]},
+        )
+        result = self.price(point)
+        if result is None:
+            return None
+        self.assertEqual(result.prices[0].price, Decimal("0.5"))
+        return [(fee.price, fee.after) for fee in result.fees]
+
+    def test_fee_followed_by_a_later_zero_continues(self) -> None:
+        for name, steps in {
+            "once": ((6.0, 60), (0, 240)),
+            "listed twice": ((6.0, 60), (6.0, 60), (0, 240), (0, 240)),
+            "zero from the start listed last": ((6.0, 60), (0, 240), (0, 0)),
+            "zero from the start listed first": ((0, 0), (6.0, 60), (0, 240)),
+            "zero from an earlier minute as well": ((6.0, 60), (0, 1), (0, 240)),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.fees_of(*steps), [(Decimal("0.1"), 60)])
+
+    def test_fee_of_the_start_followed_by_a_later_zero_continues(self) -> None:
+        self.assertEqual(self.fees_of((6.0, 0), (0, 240)), [(Decimal("0.1"), 0)])
+
+    def test_fee_and_zero_from_the_same_minute_stay_unknown(self) -> None:
+        for name, steps in {
+            "from the start": ((0, 0), (6.0, 0)),
+            "from a later minute": ((6.0, 60), (0, 60)),
+            "and a later zero": ((6.0, 60), (0, 240), (0, 60)),
+            "zero from the start before a fee from the start": ((0, 0), (6.0, 60), (0, 240), (6.0, 0)),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(self.fees_of(*steps))
+
+    def test_fees_of_different_amounts_followed_by_a_zero_stay_unknown(self) -> None:
+        for name, steps in {
+            "rising": ((6.0, 60), (12.0, 120), (0, 240)),
+            "falling": ((12.0, 60), (0, 90), (6.0, 120)),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(self.fees_of(*steps))
+
+    def test_later_zero_with_a_further_restriction_stays_unknown(self) -> None:
+        self.assertIsNone(self.fees_of((6.0, 60), (0, 240), max_kwh=1))
+
+    def test_zero_listed_before_the_fee_still_ends_it(self) -> None:
+        self.assertEqual(self.fees_of((0, 240), (6.0, 60)), [(Decimal("0.1"), 60), (Decimal(0), 240)])
+
+    def test_fee_with_a_later_zero_continues_at_points_of_a_confirmed_price(self) -> None:
+        offer = tariff(
+            "1",
+            "datex2_ecomovement",
+            elements=[
+                {"price_components": [component(6.0, kind="TIME")], "restrictions": {"min_duration": 2700}},
+                {"price_components": [component(0, kind="TIME")], "restrictions": {"min_duration": 20700}},
+                {"price_components": [component(0.76)]},
+                {"price_components": [component(0, kind="TIME")]},
+            ],
+            tax_included="YES",
+        )
+        result = self.price(self.one_point("Allego", offer))
+        assert result is not None
+        self.assertEqual(result.prices[0].price, Decimal("0.7600"))
+        self.assertEqual([(fee.price, fee.after) for fee in result.fees], [(Decimal("0.1"), 45)])
+
     def one_point(self, operator: str, *tariffs: dict[str, Any], audience: str = "AD_HOC_PAYMENT") -> ChargingPoint:
         """A fast charger of this operator in datex2_ecomovement with these tariffs."""
         source = "datex2_ecomovement"
