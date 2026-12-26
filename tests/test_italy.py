@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 
 from ev_price_data.download import LONGEST_PAUSE_SECONDS, DownloadError
 from ev_price_data.model import ChargingPoint, Current
-from ev_price_data.sources import italy
+from ev_price_data.sources import italy, openstreetmap
 from ev_price_data.tesla import is_operated_by_tesla
 
 AC, DC = Current.AC, Current.DC
@@ -340,7 +340,7 @@ class DownloadTest(unittest.TestCase):
             others_done.passed = passed
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        with mock.patch.object(italy, "download", side_effect=download):
+        with mock.patch.object(openstreetmap, "download", side_effect=download):
             try:
                 self.paths = italy.download_files(
                     Path(directory.name), others_done, sleep=sleep, clock=lambda: self.now
@@ -364,7 +364,7 @@ class DownloadTest(unittest.TestCase):
         )
 
     def test_request(self) -> None:
-        with mock.patch.object(italy, "download", side_effect=failed(400)) as download, self.assertRaises(DownloadError):
+        with mock.patch.object(openstreetmap, "download", side_effect=failed(400)) as download, self.assertRaises(DownloadError):
             italy.download_files(Path("raw"))
         [call] = download.call_args_list
         self.assertEqual("https://overpass.private.coffee/api/interpreter", call.args[0])
