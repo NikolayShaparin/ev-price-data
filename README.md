@@ -26,6 +26,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/download.py` | HTTP download helper with timeout and validation |
 | `ev_price_data/exchange_rates.py` | Loads ECB daily exchange rates |
 | `ev_price_data/run.py` | Runs the complete daily pipeline for the ODbL and SFOE datasets |
+| `ev_price_data/progress.py` | Log lines, the summary table, and the check run that shows the progress |
 | `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `germany`, `belgium`, `switzerland`, `italy`) |
 | `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
@@ -36,7 +37,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 
 ## Order of the steps
 
-For each source, on its own, so that the failure of one does not affect another:
+For each source, on its own, so that the failure of one does not affect another. The sources of a dataset are read (steps 1 to 3) at the same time, and steps 4 and 5 follow in the order of the sources:
 
 1. Read its points.
 2. `without_tesla`: decides by operator name, party, EVSE ID and source, never by the name of the site.
@@ -64,7 +65,46 @@ Each run reads `index.json` and the histories of the run before from the publish
 - The Swiss dataset in `sfoe/` never ends the run for the other one. If it cannot be built or fails its checks, it is left out with a warning, and its history is kept if there is a usable one. A damaged index of it is ignored. Only if the download of its published state fails, other than with status 404, and there is also no new Swiss result does the run end, as going on would lose that state.
 - If today's exchange rates cannot be loaded, those published by an earlier run are used, if they are at most 30 days old. They only decide whether a price is plausible.
 
-Every source that is missing, reused or expired is shown as a warning of the workflow run, and so are German prices that differ from the confirmed ones. If a source other than the Swiss one is missing, the rest is published, and the last step then fails and names it. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany waits 20 minutes whenever the server blocks it without saying for how long. It gives up after 4 hours, or if the server asks for a pause of more than an hour, and its history is then used.
+Every source that is missing, reused or expired is shown as a warning of the workflow run, and so are German prices that differ from the confirmed ones. If a source other than the Swiss one is missing, the rest is published, and the last step then fails and names it. Italy, San Marino and Vatican City are read with one query to the Overpass server of [Private.coffee](https://overpass.private.coffee/), which is told the address of this repository as contact; all other downloads send a generic User-Agent. No other server stands in for it: the query is repeated at most once, and then the history is used. The download for Germany pauses 5 seconds between pages. After a block (status 429) it waits as long as the server says. If the server does not say, it waits 1, 2, 5, 10 and then 20 minutes for blocks in a row. The download gives up after 4 hours, or if the server asks for a pause of more than an hour, and the history of Germany is then used.
+
+## Checking a running build
+
+GitHub does not show the log of a running job through `gh`. The build therefore writes its progress to a check run named `Dataset progress`. It updates it at most every 30 seconds, and at least every 2 minutes.
+
+Find the run:
+
+```sh
+gh run list --workflow daily.yml --limit 5
+```
+
+Read its progress. Replace `RUN_ID` with the ID from the list:
+
+```sh
+sha=$(gh run view RUN_ID --json headSha --jq .headSha)
+gh api "repos/{owner}/{repo}/commits/$sha/check-runs?check_name=Dataset%20progress&filter=all&per_page=100" --jq '.check_runs[] | select(.external_id == "RUN_ID") | .output.title, .output.summary'
+```
+
+In PowerShell 7, set the variable in this way, and then use the same `gh api` command:
+
+```powershell
+$sha = gh run view RUN_ID --json headSha --jq .headSha
+```
+
+The text starts with the time of the last update. If that time is more than a few minutes old and the check run is not completed, the run hangs, or the updates fail. The log says so once if they fail.
+
+After the run has ended, read the whole log. The summary table is also on the page of the run.
+
+```sh
+gh run view RUN_ID --log
+```
+
+A block by the German server is not a fault. Its log line looks like this:
+
+```
+... [ocpdb] page 7, locations datex2_enbw offset 1000: HTTP 429, Retry-After not sent, ...; waiting 60 s, next attempt at 2026-12-26 04:10:00 UTC
+```
+
+The download goes on at the stated time. A line with `giving up` means that Germany is taken from its history.
 
 ## Price rules
 

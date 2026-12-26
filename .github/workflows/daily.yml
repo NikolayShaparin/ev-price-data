@@ -15,6 +15,8 @@ permissions:
   contents: write
   pages: write
   id-token: write
+  # For the check run that shows the progress of the build.
+  checks: write
 
 concurrency:
   group: daily-dataset
@@ -23,7 +25,7 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
-    # A complete run takes 90 to 120 minutes. The download for Germany alone gives up after 4 hours.
+    # The download for Germany decides how long a run takes. It alone gives up after 4 hours.
     timeout-minutes: 330
     environment:
       name: github-pages
@@ -44,15 +46,35 @@ jobs:
         id: build
         env:
           ACCEPT_DROP: ${{ inputs.accept_drop }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PYTHONUNBUFFERED: "1"
         run: |
           # The name of the host is in lower case, the path is not changed.
           owner="${GITHUB_REPOSITORY%%/*}"
           PAGES_URL="https://${owner,,}.github.io/${GITHUB_REPOSITORY#*/}"
-          args=(--output public --previous-url "$PAGES_URL")
+          args=(--output public --previous-url "$PAGES_URL" --progress-check)
           if [ -n "$ACCEPT_DROP" ]; then
             args+=(--accept-drop "$ACCEPT_DROP")
           fi
           python -B -m ev_price_data.run "${args[@]}"
+
+      # The build completes its check run itself. This is for a build that was stopped before it could.
+      - name: Complete the progress check
+        if: ${{ always() && steps.build.outputs.check_run_id != '' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RUN: repos/${{ github.repository }}/check-runs/${{ steps.build.outputs.check_run_id }}
+          OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          if [ "$(gh api "$CHECK_RUN" --jq .status)" = completed ]; then
+            exit 0
+          fi
+          case "$OUTCOME" in
+            success|cancelled) conclusion="$OUTCOME" ;;
+            *) conclusion=failure ;;
+          esac
+          gh api --method PATCH "$CHECK_RUN" -f status=completed -f conclusion="$conclusion" --silent
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

@@ -1,5 +1,6 @@
 """Downloads for all source adapters: one request at a time, with a pause where the server asks for one."""
 
+import logging
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -8,6 +9,7 @@ from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 USER_AGENT = "Python-urllib"
@@ -17,6 +19,7 @@ run the query, which can take as long as the time limit stated in the query."""
 ATTEMPTS = 4
 LONGEST_PAUSE_SECONDS = 300
 _CHUNK = 1 << 20
+_LOG = logging.getLogger("ev_price_data.download")
 
 
 class DownloadError(Exception):
@@ -46,8 +49,12 @@ def download(
     a pause longer than `LONGEST_PAUSE_SECONDS`, it is not asked again.
     """
     part = target.with_name(target.name + ".part")
+    # Without the query, which is long and could name a key.
+    address = urlsplit(url)
+    name = f"{address.hostname}{address.path}"
     try:
         for attempt in range(1, attempts + 1):
+            started = time.monotonic()
             try:
                 headers = _fetch(Request(url, data, {"User-Agent": user_agent}), part)
             # An HTTPError is an OSError as well, so it has to come first.
@@ -61,12 +68,16 @@ def download(
                 pause, problem = None, error
             else:
                 part.replace(target)
+                megabytes = target.stat().st_size / 1e6
+                _LOG.info("%s: %.2f MB in %.1f s", name, megabytes, time.monotonic() - started)
                 return headers
             if pause is None:
                 pause = 5 * 2 ** (attempt - 1)
             if attempt == attempts or pause > LONGEST_PAUSE_SECONDS:
                 status = problem.code if isinstance(problem, HTTPError) else None
                 raise DownloadError(f"{url}: {problem} (attempt {attempt})", status) from problem
+            status = problem.code if isinstance(problem, HTTPError) else "none"
+            _LOG.info("%s: retry in %.0f s, status %s, %s", name, pause, status, problem)
             sleep(pause)
     finally:
         part.unlink(missing_ok=True)

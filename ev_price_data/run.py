@@ -9,24 +9,30 @@ The published state of the previous run is what keeps a failing source in the da
 be read for another reason than that it does not exist, the run fails and the published version stays.
 It is read before the sources, so that such a run ends early. The Swiss dataset is separate: if it
 cannot be built or does not pass its checks, only it is left out.
+
+The sources of a dataset are read at the same time, and their results are processed in their order.
 """
 
 import argparse
 import json
+import logging
 import os
 import shutil
-import sys
 import tempfile
+import threading
+import time
 import xml.etree.ElementTree as ET
 from collections import Counter
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from . import history
+from . import history, progress
 from .checks import PriceLimits, Report, check_dataset
 from .dataset import CHANGES, ODBL, Licence, SourceInfo, write_dataset
 from .download import DownloadError, download
@@ -53,6 +59,24 @@ RATES_FILE = "history/eurofxref-daily.xml"
 MAX_RATES_AGE = timedelta(days=30)
 # In percent.
 _MAX_DROP = 30
+# Not __name__, which is "__main__" when the module is run.
+_LOG = logging.getLogger("ev_price_data.run")
+
+
+def _source_log(name: str) -> logging.Logger:
+    return logging.getLogger(f"ev_price_data.{name}")
+
+
+@contextmanager
+def _stage(name: str) -> Iterator[None]:
+    """Logs the start and the duration of a part of the run."""
+    _LOG.info("%s: started", name, extra={"stage": name})
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        seconds = time.monotonic() - started
+        _LOG.info("%s: ended after %.1f s", name, seconds, extra={"stage": name, "seconds": seconds})
 
 
 class PreviousStateError(Exception):
@@ -278,6 +302,15 @@ class _PreviousState:
     """By source, why its history cannot be downloaded."""
 
 
+@dataclass
+class _Fetched:
+    """What reading one source gave."""
+
+    problems: Counter[str] = field(default_factory=Counter)
+    result: Result | None = None
+    failure: str = ""
+
+
 @dataclass(frozen=True)
 class _Built:
     """What `_build_dataset` wrote, as far as the checks need it."""
@@ -301,7 +334,6 @@ def run_pipeline(
     previous_dir: Path | None = None,
     previous_url: str | None = None,
     accept_drop: Collection[str] = (),
-    log: Callable[[str], None] = print,
 ) -> RunSummary:
     """Runs the complete daily build into `output` (which must be empty or not exist yet)."""
     run_time = now or datetime.now(UTC)
@@ -329,15 +361,16 @@ def run_pipeline(
             optional=optional,
             accept_drop=accept_drop,
             warnings=warnings,
-            log=log,
         )
 
-    main_state = load_state(main_adapters, "", False)
+    with _stage("previous state"):
+        main_state = load_state(main_adapters, "", False)
     sfoe_state: _PreviousState | None = None
     sfoe_failure: Exception | None = None
     if sfoe_adapter is not None:
         try:
-            sfoe_state = load_state((sfoe_adapter,), "sfoe", True)
+            with _stage("sfoe: previous state"):
+                sfoe_state = load_state((sfoe_adapter,), "sfoe", True)
         except Exception as error:  # The separate dataset must never block the main one.
             sfoe_failure = error
 
@@ -355,7 +388,6 @@ def run_pipeline(
         accept_drop=accept_drop,
         source_reasons=source_reasons,
         warnings=warnings,
-        log=log,
     )
     if rates_file is not None:
         (output / RATES_FILE).parent.mkdir(parents=True, exist_ok=True)
@@ -366,52 +398,54 @@ def run_pipeline(
     sfoe_other_files: list[str] = []
     if sfoe_adapter is not None:
         sfoe_output = output / "sfoe"
-        try:
-            if sfoe_state is None:
-                raise sfoe_failure or AssertionError("no state")
-            sfoe = _build_dataset(
-                output=sfoe_output,
-                work_dir=work_dir,
-                adapters=(sfoe_adapter,),
-                descriptions=descriptions,
-                limits=limits,
-                licence=SFOE_LICENCE,
-                now=run_time,
-                previous=sfoe_state,
-                optional=True,
-                accept_drop=accept_drop,
-                source_reasons=source_reasons,
-                warnings=warnings,
-                log=log,
-            )
-            sfoe_loss = sfoe.accepted_loss
-            sfoe_report = check_dataset(
-                sfoe_output,
-                limits,
-                sfoe_state.index,
-                accepted_loss=sfoe_loss,
-                other_files=_files_below(sfoe_output, "history"),
-                require_price=not sfoe.expired,
-            )
-        except PreviousStateError:
-            raise
-        except Exception as error:  # The separate dataset must never block the main one.
-            sfoe_report = Report(errors=[f"{type(error).__name__}: {error}"])
-        if sfoe_report.errors:
-            warnings.append("sfoe/: left out of this publication")
-            shutil.rmtree(sfoe_output, ignore_errors=True)
-            # The next run still needs the last good result.
-            for name, saved_history in (sfoe_state.histories if sfoe_state is not None else {}).items():
-                history.save(sfoe_output / "history" / f"{name}.json.gz", saved_history)
-        sfoe_other_files = [f"sfoe/{path}" for path in _files_below(sfoe_output)]
+        with _stage("sfoe"):
+            try:
+                if sfoe_state is None:
+                    raise sfoe_failure or AssertionError("no state")
+                sfoe = _build_dataset(
+                    output=sfoe_output,
+                    work_dir=work_dir,
+                    adapters=(sfoe_adapter,),
+                    descriptions=descriptions,
+                    limits=limits,
+                    licence=SFOE_LICENCE,
+                    now=run_time,
+                    previous=sfoe_state,
+                    optional=True,
+                    accept_drop=accept_drop,
+                    source_reasons=source_reasons,
+                    warnings=warnings,
+                )
+                sfoe_loss = sfoe.accepted_loss
+                with _stage("sfoe: checks"):
+                    sfoe_report = check_dataset(
+                        sfoe_output,
+                        limits,
+                        sfoe_state.index,
+                        accepted_loss=sfoe_loss,
+                        other_files=_files_below(sfoe_output, "history"),
+                        require_price=not sfoe.expired,
+                    )
+            except PreviousStateError:
+                raise
+            except Exception as error:  # The separate dataset must never block the main one.
+                sfoe_report = Report(errors=[f"{type(error).__name__}: {error}"])
+            if sfoe_report.errors:
+                warnings.append("sfoe/: left out of this publication")
+                shutil.rmtree(sfoe_output, ignore_errors=True)
+                # The next run still needs the last good result.
+                for name, saved_history in (sfoe_state.histories if sfoe_state is not None else {}).items():
+                    history.save(sfoe_output / "history" / f"{name}.json.gz", saved_history)
+            sfoe_other_files = [f"sfoe/{path}" for path in _files_below(sfoe_output)]
 
-    checked_main = check_dataset(
-        output,
-        limits,
-        main_state.index,
-        accepted_loss=main.accepted_loss,
-        other_files=[*_files_below(output, "history"), *sfoe_other_files],
-    )
+    with _stage("checks"):
+        checked_main = check_dataset(
+            output,
+            limits,
+            main_state.index,
+            accepted_loss=main.accepted_loss,
+            other_files=[*_files_below(output, "history"), *sfoe_other_files],
+        )
 
     return RunSummary(
         report=checked_main,
@@ -475,7 +509,6 @@ def _load_previous_state(
     optional: bool,
     accept_drop: Collection[str],
     warnings: list[str],
-    log: Callable[[str], None],
 ) -> _PreviousState:
     """The published index and histories, each history as the rules of today leave it.
 
@@ -507,7 +540,7 @@ def _load_previous_state(
             continue
         except HistoryError as error:
             state.unusable[adapter.name] = str(error)
-            log(f"[{adapter.name}] previous history ignored: {error}")
+            _source_log(adapter.name).info("previous history ignored: %s", error)
             continue
         if loaded is None:
             continue
@@ -515,12 +548,14 @@ def _load_previous_state(
         good = loaded.good
         points = tuple(p for p in good.points if publishable(p.source, p.sub_source or ""))
         if len(points) != len(good.points):
-            log(f"[{adapter.name}] {len(good.points) - len(points)} points of the history are no longer published")
+            _source_log(adapter.name).info(
+                "%d points of the history are no longer published", len(good.points) - len(points)
+            )
         if adapter.current_rules is not None:
             problems: Counter[str] = Counter()
             points = tuple(adapter.current_rules(points, problems))
             for problem, count in sorted(problems.items()):
-                log(f"[{adapter.name}] history, {problem}: {count}")
+                _source_log(adapter.name).info("history, %s: %d", problem, count)
         # The new result follows the rules of today as well, so a stricter rule is no drop.
         if points != good.points:
             counts = _count_source(points, good.run_time, limits.units_per_euro)
@@ -528,6 +563,52 @@ def _load_previous_state(
         if points:
             state.histories[adapter.name] = loaded
     return state
+
+
+def _fetch_source(
+    adapter: SourceAdapter, directory: Path, now: datetime, units_per_euro: Mapping[str, Decimal]
+) -> _Fetched:
+    """Reads, filters and counts one source. Runs in a thread of its own."""
+    threading.current_thread().name = adapter.name
+    log = _source_log(adapter.name)
+    log.info("reading started", extra={"state": "running"})
+    started = time.monotonic()
+    fetched = _Fetched()
+    try:
+        raw_points, data_time = adapter.fetch(directory, fetched.problems, now)
+        filtered = list(without_tesla(raw_points, fetched.problems))
+        counts = _count_source(filtered, now, units_per_euro)
+        fetched.result = Result(tuple(filtered), data_time, now, counts)
+    except Exception as error:  # One source failing must never affect another source.
+        fetched.failure = f"{type(error).__name__}: {error}"
+        seconds = time.monotonic() - started
+        log.info(
+            "failed after %.1f s: %s", seconds, fetched.failure, extra={"state": "failed", "seconds": seconds}
+        )
+    else:
+        seconds = time.monotonic() - started
+        log.info(
+            "read in %.1f s: %d points, %d with a price",
+            seconds,
+            len(filtered),
+            counts.priced_points,
+            extra={"state": "done", "seconds": seconds, "points": len(filtered), "priced": counts.priced_points},
+        )
+    return fetched
+
+
+def _in_background[T](function: Callable[..., T], *args: Any) -> Future[T]:
+    """Calls the function in a daemon thread, which a run that has failed does not wait for."""
+    future: Future[T] = Future()
+
+    def call() -> None:
+        try:
+            future.set_result(function(*args))
+        except BaseException as error:  # Raised again by `result`.
+            future.set_exception(error)
+
+    threading.Thread(target=call, daemon=True).start()
+    return future
 
 
 def _build_dataset(
@@ -544,7 +625,6 @@ def _build_dataset(
     accept_drop: Collection[str],
     source_reasons: dict[str, str],
     warnings: list[str],
-    log: Callable[[str], None],
 ) -> _Built:
     """Writes one dataset with its histories.
 
@@ -559,25 +639,25 @@ def _build_dataset(
     expired = False
     missing: list[str] = []
 
-    for adapter in adapters:
-        source_dir = work_dir / adapter.name
-        source_dir.mkdir(parents=True, exist_ok=True)
-        problems: Counter[str] = Counter()
+    # The separate dataset is the optional one, so its stages are named after it.
+    prefix = "sfoe: " if optional else ""
+    directories = [work_dir / adapter.name for adapter in adapters]
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
+    # Reading is mostly waiting for servers, so all sources are read at the same time. The results are
+    # processed in the order of the adapters, so that the output does not depend on which ends first.
+    futures = [
+        _in_background(_fetch_source, adapter, directory, now, limits.units_per_euro)
+        for adapter, directory in zip(adapters, directories)
+    ]
+    for adapter, future in zip(adapters, futures):
+        fetched = future.result()
+        log = _source_log(adapter.name)
+        problems, new_result, failure = fetched.problems, fetched.result, fetched.failure
         previous_history = previous.histories.get(adapter.name)
         state_error = previous.errors.get(adapter.name) or previous.index_error
-
-        new_result: Result | None = None
-        failure = ""
-        try:
-            raw_points, data_time = adapter.fetch(source_dir, problems, now)
-            filtered = list(without_tesla(raw_points, problems))
-            counts = _count_source(filtered, now, limits.units_per_euro)
-            new_result = Result(tuple(filtered), data_time, now, counts)
-        except Exception as error:  # One source failing must never affect another source.
-            failure = f"{type(error).__name__}: {error}"
-            log(f"[{adapter.name}] failed: {failure}")
         for problem, count in sorted(problems.items()):
-            log(f"[{adapter.name}] {problem}: {count}")
+            log.info("%s: %d", problem, count)
         if adapter.warn_about is not None:
             # One warning for all, because GitHub shows only the first ten of a step.
             to_check = [f"{problem}: {count}" for problem, count in sorted(problems.items()) if adapter.warn_about in problem]
@@ -614,11 +694,15 @@ def _build_dataset(
 
         choice = history.choose(new_result, previous_history, now, accept_drop=drop_ok)
         source_reasons[adapter.name] = str(choice.reason)
-        log(
-            f"[{adapter.name}] {choice.reason}"
-            f" (points={len(choice.points)}, expired={choice.expired}, sites_lost={choice.sites_lost})"
-        )
         detail = f"{choice.reason} ({failure})" if failure else str(choice.reason)
+        log.info(
+            "%s (points=%d, expired=%s, sites_lost=%d)",
+            choice.reason,
+            len(choice.points),
+            choice.expired,
+            choice.sites_lost,
+            extra={"reason": detail},
+        )
         if not choice.points:
             missing.append(adapter.name)
             warnings.append(f"{adapter.name}: not in the dataset, {detail}")
@@ -638,23 +722,25 @@ def _build_dataset(
         if adapter.is_register:
             register_sources.add(adapter.name)
 
-    combined_problems: Counter[str] = Counter()
-    # Step 6: run Tesla removal again in case a reused history predates a new Tesla rule.
-    no_tesla = without_tesla(all_points, combined_problems)
-    # Step 7: keep each EVSE ID from the first (most preferred) source only.
-    deduped = without_duplicates(no_tesla, combined_problems)
-    # Step 8: build sites and compute prices.
-    sites = build_sites(deduped, now, limits.units_per_euro)
-    # Step 9: drop unpriced register entries within 100 m of a priced charger of the same speed.
-    sites = without_covered_register_entries(sites, register_sources, combined_problems)
+    with _stage(f"{prefix}combining"):
+        combined_problems: Counter[str] = Counter()
+        # Step 6: run Tesla removal again in case a reused history predates a new Tesla rule.
+        no_tesla = without_tesla(all_points, combined_problems)
+        # Step 7: keep each EVSE ID from the first (most preferred) source only.
+        deduped = without_duplicates(no_tesla, combined_problems)
+        # Step 8: build sites and compute prices.
+        sites = build_sites(deduped, now, limits.units_per_euro)
+        # Step 9: drop unpriced register entries within 100 m of a priced charger of the same speed.
+        sites = without_covered_register_entries(sites, register_sources, combined_problems)
     if combined_problems:
-        log(f"combined problems: {dict(combined_problems)}")
+        _LOG.info("combined problems: %s", dict(combined_problems))
 
-    source_infos = _source_infos(sites, descriptions, source_times, now)
-    # Step 10: write dataset files into the empty directory (index.json last), then histories beside them.
-    write_dataset(output, sites, source_infos, created=now, licence=licence)
-    for name, saved_history in histories_to_save:
-        history.save(output / "history" / f"{name}.json.gz", saved_history)
+    with _stage(f"{prefix}writing"):
+        source_infos = _source_infos(sites, descriptions, source_times, now)
+        # Step 10: write dataset files into the empty directory (index.json last), then histories beside them.
+        write_dataset(output, sites, source_infos, created=now, licence=licence)
+        for name, saved_history in histories_to_save:
+            history.save(output / "history" / f"{name}.json.gz", saved_history)
     return _Built(accepted_loss, expired, missing)
 
 
@@ -782,6 +868,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="",
         help="Optional comma-separated subset of source names to run.",
     )
+    parser.add_argument(
+        "--progress-check",
+        action="store_true",
+        help=f"Publish the progress as the check run '{progress.CHECK_NAME}' of a GitHub Actions run.",
+    )
     args = parser.parse_args(argv)
 
     names = [a.name for a in (*MAIN_ADAPTERS, SFOE_ADAPTER)]
@@ -797,6 +888,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     sfoe_adapter = SFOE_ADAPTER if not selected or SFOE_ADAPTER.name in selected else None
     accept_drop = _parse_accept_drop(args.accept_drop)
 
+    selected_names = [a.name for a in (*main_adapters, sfoe_adapter) if a is not None]
+    collected = progress.Progress(selected_names)
+    console = progress.console_handler(collected.start)
+    package_log = logging.getLogger("ev_price_data")
+    level = package_log.level
+    package_log.setLevel(logging.INFO)
+    for handler in (console, collected):
+        package_log.addHandler(handler)
+    check = progress.check_run(collected, os.environ) if args.progress_check else None
+    if check is not None:
+        check.start()
+
     def execute(work: Path) -> RunSummary:
         return run_pipeline(
             args.output,
@@ -808,31 +911,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             accept_drop=accept_drop,
         )
 
+    def publish() -> int:
+        try:
+            if args.work_dir is not None:
+                summary = execute(args.work_dir)
+            else:
+                # A source that was still being read when the run failed may still be writing here.
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                    summary = execute(Path(tmp))
+        except PreviousStateError as error:
+            print(_annotation("error", f"Nothing published: {error}"))
+            return 1
+
+        for warning in summary.source_warnings:
+            print(_annotation("warning", warning))
+        for warning in summary.report.warnings:
+            print(_annotation("warning", f"main: {warning}"))
+        for error in summary.report.errors:
+            print(_annotation("error", f"main: {error}"))
+        if summary.sfoe_report is not None:
+            for problem in (*summary.sfoe_report.warnings, *summary.sfoe_report.errors):
+                print(_annotation("warning", f"sfoe: {problem}"))
+        if (outputs := os.environ.get("GITHUB_OUTPUT")) and not summary.report.errors:
+            # For the last step of the workflow, which reports them after the publication.
+            with open(outputs, "a", encoding="utf-8") as file:
+                file.write(f"missing_sources={' '.join(summary.missing_sources)}\n")
+
+        return 1 if summary.report.errors else 0
+
+    conclusion = "failure"
     try:
-        if args.work_dir is not None:
-            summary = execute(args.work_dir)
-        else:
-            with tempfile.TemporaryDirectory() as tmp:
-                summary = execute(Path(tmp))
-    except PreviousStateError as error:
-        print(_annotation("error", f"Nothing published: {error}"))
-        return 1
-
-    for warning in summary.source_warnings:
-        print(_annotation("warning", warning))
-    for warning in summary.report.warnings:
-        print(_annotation("warning", f"main: {warning}"))
-    for error in summary.report.errors:
-        print(_annotation("error", f"main: {error}"))
-    if summary.sfoe_report is not None:
-        for problem in (*summary.sfoe_report.warnings, *summary.sfoe_report.errors):
-            print(_annotation("warning", f"sfoe: {problem}"))
-    if (outputs := os.environ.get("GITHUB_OUTPUT")) and not summary.report.errors:
-        # For the last step of the workflow, which reports them after the publication.
-        with open(outputs, "a", encoding="utf-8") as file:
-            file.write(f"missing_sources={' '.join(summary.missing_sources)}\n")
-
-    return 1 if summary.report.errors else 0
+        code = publish()
+        conclusion = "success" if code == 0 else "failure"
+        return code
+    except KeyboardInterrupt:
+        conclusion = "cancelled"
+        raise
+    finally:
+        if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            try:
+                with open(path, "a", encoding="utf-8", errors="replace") as file:
+                    file.write(collected.table())
+            except Exception as error:  # The summary must never fail a build.
+                _LOG.warning("no summary written: %s", error)
+        if check is not None:
+            check.close(conclusion)
+        for handler in (console, collected):
+            package_log.removeHandler(handler)
+        package_log.setLevel(level)
 
 
 if __name__ == "__main__":

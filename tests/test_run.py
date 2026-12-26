@@ -2,6 +2,7 @@ import gzip
 import json
 import io
 import tempfile
+import threading
 import unittest
 from collections import Counter
 from dataclasses import replace
@@ -92,16 +93,42 @@ class RunPipelineTest(unittest.TestCase):
     def run_once(self, name: str, **kwargs):
         output = self.root / name
         work = self.root / f"{name}-work"
-        logs: list[str] = []
-        summary = run_pipeline(
-            output,
-            work,
-            units_per_euro=UNITS_PER_EURO,
-            descriptions=self.descriptions,
-            log=logs.append,
-            **kwargs,
+        with self.assertLogs("ev_price_data", "INFO") as logs:
+            summary = run_pipeline(
+                output,
+                work,
+                units_per_euro=UNITS_PER_EURO,
+                descriptions=self.descriptions,
+                **kwargs,
+            )
+        return output, summary, logs.output
+
+    def test_unreadable_state_ends_the_run_while_another_source_is_still_read(self):
+        released = threading.Event()
+        ended = threading.Event()
+        self.addCleanup(released.set)
+
+        def blocked(_directory: Path, _problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
+            released.wait(30)
+            ended.set()
+            return [], NOW
+
+        published = self.root / "published"
+        published.mkdir()
+        (published / "index.json").write_text(
+            json.dumps({"sites": 1, "sources": {"direct": {"points": 1, "pricedPoints": 1}}}), encoding="utf-8"
         )
-        return output, summary, logs
+        with self.assertRaises(PreviousStateError):
+            self.run_once(
+                "blocked",
+                now=NOW,
+                main_adapters=(_failing_adapter("direct"), SourceAdapter("export", blocked)),
+                sfoe_adapter=None,
+                previous_dir=published,
+            )
+        self.assertFalse(ended.is_set())
+        released.set()
+        self.assertTrue(ended.wait(10))
 
     def test_full_run_deduplicates_drops_register_entries_and_separates_sfoe(self):
         shared_evse = "DE*EXA*E100"
@@ -545,7 +572,6 @@ class RunPipelineTest(unittest.TestCase):
                 main_adapters=(_adapter("direct", _points("direct")),),
                 sfoe_adapter=None,
                 previous_dir=published,
-                log=lambda _: None,
             )
         return output, summary
 
@@ -562,10 +588,43 @@ class RunPipelineTest(unittest.TestCase):
             with self.subTest(previous=previous), self.assertRaises(DownloadError):
                 self.run_with_rates(f"no-rates-{previous is None}", previous, None)
 
+    def test_sources_are_read_at_the_same_time_and_the_order_of_their_end_does_not_matter(self):
+        def build(name: str, order: tuple[str, ...]):
+            ended = {source: threading.Event() for source in order}
+
+            def adapter(source: str) -> SourceAdapter:
+                def fetch(_dir: Path, problems: Counter[str], _now: datetime):
+                    # All have to run at once, as each waits for the one that ends before it.
+                    before = order.index(source) - 1
+                    if before >= 0 and not ended[order[before]].wait(10):
+                        raise AssertionError("not read at the same time")
+                    problems[f"checked price of {source}"] += 1
+                    ended[source].set()
+                    if source == "export":
+                        raise RuntimeError("boom")
+                    return _points(source, 3), NOW
+
+                return SourceAdapter(source, fetch, warn_about="price")
+
+            output, summary, _ = self.run_once(
+                name, now=NOW, main_adapters=tuple(map(adapter, ("direct", "export", "register"))), sfoe_adapter=None
+            )
+            files = {path: (output / path).read_bytes() for path in run._files_below(output)}
+            return files, summary.source_warnings, list(summary.source_reasons.items())
+
+        forward = build("forward", ("direct", "export", "register"))
+        backward = build("backward", ("register", "export", "direct"))
+        self.assertEqual(forward, backward)
+        self.assertIn("export: not in the dataset, source failed (RuntimeError: boom)", forward[1])
+        self.assertEqual(["direct", "export", "register"], [source for source, _ in forward[2]])
+        self.assertIn("history/register.json.gz", forward[0])
+
 
 class MainTest(unittest.TestCase):
     def main(self, *arguments: str, **pipeline) -> tuple[int, str]:
         with (
+            # The tests run in a workflow themselves and must not add to its summary.
+            patch.dict("os.environ", {"GITHUB_STEP_SUMMARY": ""}),
             patch.object(run, "run_pipeline", **pipeline),
             patch("sys.stdout", new_callable=io.StringIO) as out,
             patch("sys.stderr", new_callable=io.StringIO),

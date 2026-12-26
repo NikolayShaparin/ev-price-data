@@ -75,6 +75,14 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(7, self.pauses[0])
         self.assertAlmostEqual(60, self.pauses[1], delta=5)
 
+    def test_retries_and_the_finished_download_are_logged_without_the_query(self):
+        self.url += "?key=secret"
+        with self.assertLogs("ev_price_data.download", "INFO") as logs:
+            self.download((429, {"Retry-After": "7"}, b""), COMPLETE)
+        retry, done = [record.getMessage() for record in logs.records]
+        self.assertEqual("127.0.0.1/file: retry in 7 s, status 429, HTTP Error 429: Too Many Requests", retry)
+        self.assertRegex(done, r"^127\.0\.0\.1/file: 0\.00 MB in \d+\.\d s$")
+
     def test_pauses_grow_without_request_from_the_server(self):
         self.download((500, {}, b""), (502, {"Retry-After": "soon"}, b""), COMPLETE)
         self.assertEqual([5, 10], self.pauses)
