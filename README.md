@@ -30,6 +30,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `.github/workflows/status-fr.yml` | Publishes the live status of France |
+| `trigger/` | Starts the two workflows on time from an own server, see [its README](trigger/README.md) |
 | `docs/format.md` | The published files, for authors of clients |
 | `tests/` | Unit tests with hand-written data |
 

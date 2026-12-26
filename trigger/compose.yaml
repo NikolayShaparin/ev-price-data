@@ -1,0 +1,18 @@
+services:
+  trigger:
+    image: python:3.13-slim
+    command: ["python", "-u", "/app/trigger_workflows.py"]
+    # Must be able to read the token file.
+    user: "${TRIGGER_UID:-1000}:${TRIGGER_GID:-1000}"
+    restart: unless-stopped
+    environment:
+      GITHUB_TOKEN_FILE: /run/secrets/github_token
+      GITHUB_REPOSITORY: "${GITHUB_REPOSITORY:-NikolayShaparin/ev-price-data}"
+    volumes:
+      - ./trigger_workflows.py:/app/trigger_workflows.py:ro
+    secrets:
+      - github_token
+
+secrets:
+  github_token:
+    file: ./github_token
