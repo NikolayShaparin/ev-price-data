@@ -1,3 +1,4 @@
+import gzip
 import io
 import json
 import tempfile
@@ -893,7 +894,11 @@ class GermanyTest(unittest.TestCase):
                 return _FakeResponse(page([{"id": "1"}], next_offset=1000).encode())
             return _FakeResponse(page([]).encode())
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(germany, "urlopen", side_effect=fake_urlopen):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(germany, "urlopen", side_effect=fake_urlopen),
+            self.assertLogs("ev_price_data.ocpdb"),
+        ):
             tariffs, associations, locations = download_files(
                 Path(directory),
                 sub_sources=("datex2_enbw",),
@@ -904,7 +909,7 @@ class GermanyTest(unittest.TestCase):
         self.assertEqual(len(tariffs), 2)
         self.assertEqual(len(associations), 1)
         self.assertEqual(len(locations["datex2_enbw"]), 1)
-        self.assertEqual(sleeps[0], 600.0)
+        self.assertEqual(sleeps[0], 120.0)
         self.assertEqual(sleeps[1:], [60, 60, 60, 60])
         self.assertIn("source_uid=datex2_enbw", calls[-1])
 
@@ -926,6 +931,7 @@ class GermanyTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(germany, "urlopen", side_effect=fake_urlopen),
             self.assertRaises(DownloadError),
+            self.assertLogs("ev_price_data.ocpdb"),
         ):
             download_files(Path(directory), sleep=sleeps.append, clock=lambda: clock(sleeps))
         return calls, sleeps
@@ -939,21 +945,124 @@ class GermanyTest(unittest.TestCase):
 
     def test_download_gives_up_at_its_deadline(self) -> None:
         # Each request takes so long that only one pause still fits before the end.
-        calls, sleeps = self.rate_limited(None, lambda sleeps: len(sleeps) * (germany.MAX_DOWNLOAD_SECONDS - 1199.0))
-        self.assertEqual((2, [1200.0]), (len(calls), sleeps))
+        calls, sleeps = self.rate_limited(None, lambda sleeps: len(sleeps) * (germany.MAX_DOWNLOAD_SECONDS - 61.0))
+        self.assertEqual((2, [60.0]), (len(calls), sleeps))
 
     def test_download_survives_a_long_block(self) -> None:
         # Until the deadline, with the pauses as the only time that passes.
         calls, sleeps = self.rate_limited(None, sum)
-        self.assertEqual((13, [1200.0] * 12), (len(calls), sleeps))
-        # A pause that the server states is respected, but at least 10 minutes long.
-        for stated, pause in (("1800", 1800.0), ("0", 600.0)):
-            with self.subTest(stated=stated):
-                self.assertEqual({pause}, set(self.rate_limited(stated, sum)[1]))
+        self.assertEqual((16, [60, 120, 300, 600] + [1200] * 11), (len(calls), sleeps))
+        # A pause that the server states is respected.
+        self.assertEqual({1800.0}, set(self.rate_limited("1800", sum)[1]))
 
     def test_download_repeats_other_failures_only_a_few_times(self) -> None:
         calls, sleeps = self.rate_limited(None, sum, status=503)
         self.assertEqual((4, [5, 10, 20]), (len(calls), sleeps))
+
+    def download(self, answers: list[Any], **options: Any) -> tuple[list[float], list[bytes], list[str]]:
+        """Downloads with the answers in the given order, then with empty pages.
+
+        An answer is the response or the error. Returns the pauses, the written pages and the log lines.
+        """
+        sleeps: list[float] = []
+        self.requests: list[Any] = []
+
+        def fake_urlopen(request: Any, timeout: float = 0) -> _FakeResponse:
+            self.requests.append(request)
+            answer = answers.pop(0) if answers else _FakeResponse(page([]).encode())
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(germany, "urlopen", side_effect=fake_urlopen),
+            self.assertLogs("ev_price_data.ocpdb") as logs,
+        ):
+            tariffs, associations, _ = download_files(
+                Path(directory), sub_sources=(), sleep=sleeps.append, clock=lambda: 0.0, **options
+            )
+            written = [path.read_bytes() for path in tariffs + associations]
+        return sleeps, written, [record.getMessage() for record in logs.records]
+
+    def refused(self, headers: dict[str, str] | None = None, body: bytes = b"", status: int = 429) -> HTTPError:
+        return HTTPError("url", status, "Refused", headers or {}, io.BytesIO(body))  # type: ignore[arg-type]
+
+    def test_page_pause_is_short(self) -> None:
+        self.assertEqual([5, 5], self.download([])[0])
+
+    def test_download_waits_longer_after_each_429(self) -> None:
+        sleeps = self.download([self.refused() for _ in range(6)])[0]
+        self.assertEqual([60, 120, 300, 600, 1200, 1200, 5, 5], sleeps)
+
+    def test_waits_start_again_at_the_next_page(self) -> None:
+        more = _FakeResponse(page([{"id": "1"}], next_offset=1000).encode())
+        sleeps = self.download([self.refused(), self.refused(), more, self.refused()])[0]
+        self.assertEqual([60, 120, 5, 60, 5, 5], sleeps)
+
+    def test_short_retry_after_is_not_shorter_than_the_page_pause(self) -> None:
+        sleeps = self.download([self.refused({"Retry-After": "0"}), self.refused({"Retry-After": "30"})])[0]
+        self.assertEqual([5, 30, 5, 5], sleeps)
+
+    def test_reads_gzip_and_plain_answers(self) -> None:
+        body = page([]).encode()
+        packed = _FakeResponse(gzip.compress(body))
+        packed.headers["Content-Encoding"] = "gzip"
+        written = self.download([packed, _FakeResponse(body)])[1]
+        self.assertEqual([body, body], written)
+        self.assertEqual("gzip", self.requests[0].get_header("Accept-encoding"))
+
+    def test_repeats_a_broken_gzip_answer(self) -> None:
+        body = page([]).encode()
+        complete = gzip.compress(body)
+        for name, broken in (
+            ("truncated", complete[:-5]),
+            ("corrupt", complete[:10] + b"\xff" * 20),
+            ("not gzip", body),
+        ):
+            with self.subTest(name):
+                answer = _FakeResponse(broken)
+                answer.headers["Content-Encoding"] = "gzip"
+                sleeps, written, lines = self.download([answer])
+                self.assertEqual([5, 5, 5], sleeps)
+                self.assertEqual([body, body], written)
+                self.assertIn("broken gzip answer", lines[0])
+
+    def test_logs_pages_and_the_end(self) -> None:
+        answer = _FakeResponse(page([{"id": "1"}]).encode())
+        answer.headers["X-Total-Count"] = "1"
+        lines = self.download([answer])[2]
+        self.assertIn("page 1, tariffs offset 0: 1 items (query total 1)", lines[0])
+        self.assertIn("page 2, tariff-associations offset 0: 0 items (query total not stated)", lines[1])
+        self.assertIn("download complete: 2 pages", lines[2])
+
+    def test_logs_what_the_server_said_with_429(self) -> None:
+        headers = {
+            "Retry-After": "90",
+            "X-Retry-In": "1m30s",
+            "RateLimit-Remaining": "0",
+            "Server": "nginx",
+            "Via": "1.1 proxy",
+            "Set-Cookie": "secret",
+            "Content-Encoding": "gzip",
+        }
+        body = gzip.compress(b"Too many\nrequests " + b"x" * 400)
+        lines = self.download([self.refused(headers, body)])[2]
+        for part in (
+            "page 1, tariffs offset 0: HTTP 429, Retry-After 90",
+            "X-Retry-In: 1m30s",
+            "RateLimit-Remaining: 0",
+            "Server: nginx",
+            "Via: 1.1 proxy",
+            "Too many requests xxx",
+            "waiting 90 s, next attempt at ",
+            " UTC",
+        ):
+            self.assertIn(part, lines[0])
+        self.assertNotIn("\n", lines[0])
+        self.assertNotIn("secret", lines[0])
+        self.assertNotIn("x" * 300, lines[0])
+        self.assertIn("1 answers with HTTP 429, 90 s waited", lines[-1])
 
 
 if __name__ == "__main__":

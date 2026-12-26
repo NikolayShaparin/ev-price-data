@@ -1,17 +1,25 @@
 """Germany: OCPDB of MobiData BW, through its OCPI 3.0 interface.
 
 Reads tariffs, tariff associations and the locations of enabled sub-sources one page at a time.
-Requests with `offset` or `limit` >= 500 are rate-limited by the server, so `download_files` pauses
-between pages and waits after HTTP 429.
+
+The server counts a request with `offset` or with `limit` >= 500 as a bulk request. It states these limits per
+client: 60 requests per minute with bursts of 120, 3 requests in flight, `limit` at most 1000. It asks clients to
+fetch one page after the other and to repeat a request after HTTP 429 with a delay, and it can answer with gzip.
+`download_files` therefore requests one page at a time and pauses briefly in between. HTTP 429 also comes far below
+these limits, probably from a limit that all clients share. Such blocks often end after a minute or two, and a
+longer pause between pages does not prevent them. Each 429 is logged with what the server said.
 """
 
+import gzip
 import json
+import logging
 import math
 import time
+import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time as day_time
+from datetime import UTC, date, datetime, time as day_time, timedelta
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -41,18 +49,18 @@ from .germany_outline import OUTLINE
 SOURCE = "ocpdb"
 BASE_URL = "https://api.mobidata-bw.de/ocpdb/api/ocpi/3.0"
 PAGE_SIZE = 1000
-PAGE_PAUSE_SECONDS = 60
-RATE_LIMIT_PAUSE_SECONDS = 600
-"""Minimum wait after HTTP 429, matching the server's bulk-request limit."""
-UNSTATED_RATE_LIMIT_PAUSE_SECONDS = 1200
-"""Wait after HTTP 429 if the server does not say how long. Blocks of about 20 minutes and more were seen."""
+PAGE_PAUSE_SECONDS = 5
+"""Pause after each page."""
+UNSTATED_RATE_LIMIT_PAUSES_SECONDS = (60, 120, 300, 600, 1200)
+"""Waits after consecutive HTTP 429 for one page if the server does not say how long. The last one repeats, since
+blocks of about 20 minutes and more were seen."""
 MAX_ATTEMPTS = 4
 """For other failures of the same page. After HTTP 429 only the time for all pages is limited, since a block can
 last longer than a few pauses."""
 LONGEST_RETRY_AFTER_SECONDS = 3600
 """If the server asks for a longer pause, it is not asked again."""
 MAX_DOWNLOAD_SECONDS = 4 * 3600
-"""For all pages with their pauses. A complete run takes about half of it."""
+"""For all pages with their pauses. A complete download has about 63 pages with 160 MB, 13 MB with gzip."""
 
 ENABLED_SUB_SOURCES: tuple[str, ...] = (
     # Preferred over datex2_e_clearing_net, which is +0.02 EUR/kWh net higher on shared EVSEs.
@@ -75,6 +83,8 @@ eaaze_pbw, heilbronn_neckarbogen and ochp_albwerk (no publisher licence), openda
 directly by sources/switzerland.py outside ODbL), and bnetza_api (register without tariffs).
 """
 
+_LOG = logging.getLogger("ev_price_data.ocpdb")
+_LOGGED_BODY_CHARACTERS = 300
 _MAX_PAGES = 200
 _PLAUSIBLE_KW = (1, 2000)
 _NOT_IN_USE = {"REMOVED", "PLANNED"}
@@ -237,6 +247,38 @@ type _Key = tuple[str, str]
 """Sub-source and internal ID (tariff ID or EVSE UID)."""
 
 
+@dataclass
+class _Progress:
+    """What one download of all pages has done so far."""
+
+    page_pause: float
+    sleep: Callable[[float], None]
+    clock: Callable[[], float]
+    start: float
+    pages: int = 0
+    wire_bytes: int = 0
+    json_bytes: int = 0
+    rate_limits: int = 0
+    rate_limit_seconds: float = 0
+
+    @property
+    def end(self) -> float:
+        return self.start + MAX_DOWNLOAD_SECONDS
+
+    def wait(self, seconds: float) -> None:
+        if self.clock() + seconds > self.end:
+            raise DownloadError(f"{BASE_URL}: not finished within {MAX_DOWNLOAD_SECONDS} s")
+        self.sleep(seconds)
+
+
+class _Answer(NamedTuple):
+    total: str | None
+    """The X-Total-Count header: the number of items of all pages of the query."""
+    wire_bytes: int
+    json_bytes: int
+    seconds: float
+
+
 def download_files(
     directory: Path,
     *,
@@ -250,105 +292,169 @@ def download_files(
     Returns `(tariff_pages, association_pages, location_pages_by_sub_source)`.
     Gives up if a pause would end more than `MAX_DOWNLOAD_SECONDS` after the start.
     """
-    end = clock() + MAX_DOWNLOAD_SECONDS
-
-    def wait(seconds: float) -> None:
-        if clock() + seconds > end:
-            raise DownloadError(f"{BASE_URL}: not finished within {MAX_DOWNLOAD_SECONDS} s")
-        sleep(seconds)
-
-    tariffs = _download_pages("tariffs", "tariffs", "", directory, pause_seconds=pause_seconds, sleep=wait)
-    associations = _download_pages(
-        "tariff-associations", "tariff-associations", "", directory, pause_seconds=pause_seconds, sleep=wait
-    )
+    progress = _Progress(pause_seconds, sleep, clock, clock())
+    tariffs = _download_pages("tariffs", "", directory, progress)
+    associations = _download_pages("tariff-associations", "", directory, progress)
     locations = {
-        sub_source: _download_pages(
-            "locations",
-            f"locations-{sub_source}",
-            f"&source_uid={sub_source}",
-            directory,
-            pause_seconds=pause_seconds,
-            sleep=wait,
-        )
-        for sub_source in sub_sources
+        sub_source: _download_pages("locations", sub_source, directory, progress) for sub_source in sub_sources
     }
+    _LOG.info(
+        "download complete: %d pages, %.1f MB received (%.1f MB of JSON), %d answers with HTTP 429, "
+        "%.0f s waited for them, %.0f s in total",
+        progress.pages,
+        progress.wire_bytes / 1e6,
+        progress.json_bytes / 1e6,
+        progress.rate_limits,
+        progress.rate_limit_seconds,
+        clock() - progress.start,
+    )
     return tariffs, associations, locations
 
 
-def _download_pages(
-    endpoint: str,
-    prefix: str,
-    query: str,
-    directory: Path,
-    *,
-    pause_seconds: float,
-    sleep: Callable[[float], None],
-) -> list[Path]:
+def _download_pages(endpoint: str, sub_source: str, directory: Path, progress: _Progress) -> list[Path]:
+    prefix = f"{endpoint}-{sub_source}" if sub_source else endpoint
+    query = f"&source_uid={sub_source}" if sub_source else ""
     pages: list[Path] = []
     offset: int | None = 0
     for _ in range(_MAX_PAGES):
         if offset is None:
             return pages
         path = directory / f"{prefix}-{offset:07d}.json"
-        _download_page(f"{BASE_URL}/{endpoint}?limit={PAGE_SIZE}&offset={offset}{query}", path, sleep=sleep)
+        name = " ".join(filter(None, (endpoint, sub_source, f"offset {offset}")))
+        url = f"{BASE_URL}/{endpoint}?limit={PAGE_SIZE}&offset={offset}{query}"
+        answer = _download_page(url, path, name, progress)
         payload = _payload(path)
         items = payload["items"]
         pages.append(path)
+        progress.pages += 1
+        progress.wire_bytes += answer.wire_bytes
+        progress.json_bytes += answer.json_bytes
+        _LOG.info(
+            "page %d, %s: %d items (query total %s), %.2f MB received (%.2f MB of JSON), request %.1f s, "
+            "%.0f s since start",
+            progress.pages,
+            name,
+            len(items),
+            answer.total or "not stated",
+            answer.wire_bytes / 1e6,
+            answer.json_bytes / 1e6,
+            answer.seconds,
+            progress.clock() - progress.start,
+        )
         next_offset = payload.get("next_offset")
         if not items or not isinstance(next_offset, int) or isinstance(next_offset, bool) or next_offset <= offset:
-            if pause_seconds:
-                sleep(pause_seconds)
+            if progress.page_pause:
+                progress.wait(progress.page_pause)
             return pages
         offset = next_offset
-        if pause_seconds:
-            sleep(pause_seconds)
+        if progress.page_pause:
+            progress.wait(progress.page_pause)
     raise ValueError(f"More than {_MAX_PAGES} pages: {prefix}")
 
 
-def _download_page(url: str, target: Path, *, sleep: Callable[[float], None]) -> None:
+def _download_page(url: str, target: Path, name: str, progress: _Progress) -> _Answer:
     part = target.with_name(target.name + ".part")
+    page = f"page {progress.pages + 1}, {name}"
     try:
         failures = 0
+        rate_limits_in_a_row = 0
         while True:
+            started = progress.clock()
             try:
-                _fetch(url, part)
+                headers, wire_bytes, json_bytes = _fetch(url, part)
             except HTTPError as error:
+                body = _error_body(error)
                 error.close()
                 if error.code != 429 and error.code < 500:
                     raise DownloadError(f"{url}: status {error.code}") from error
                 pause = _requested_pause(error.headers.get("Retry-After"))
                 if error.code == 429:
                     if pause is None:
-                        pause = UNSTATED_RATE_LIMIT_PAUSE_SECONDS
-                    pause = max(pause, RATE_LIMIT_PAUSE_SECONDS)
+                        steps = UNSTATED_RATE_LIMIT_PAUSES_SECONDS
+                        pause = steps[min(rate_limits_in_a_row, len(steps) - 1)]
+                    rate_limits_in_a_row += 1
+                    progress.rate_limits += 1
+                    # A server that asks for no or a very short pause is still not asked faster than for pages.
+                    pause = max(pause, progress.page_pause)
+                    _log_rate_limit(page, error, body, pause, progress)
                 else:
+                    rate_limits_in_a_row = 0
                     failures += 1
                 problem: Exception = error
             except (OSError, HTTPException) as error:
+                rate_limits_in_a_row = 0
                 failures += 1
                 pause, problem = None, error
             else:
                 part.replace(target)
-                return
+                return _Answer(headers.get("X-Total-Count"), wire_bytes, json_bytes, progress.clock() - started)
             if pause is None:
                 pause = 5 * 2 ** (failures - 1)
             if failures == MAX_ATTEMPTS or pause > LONGEST_RETRY_AFTER_SECONDS:
                 raise DownloadError(f"{url}: {problem} (failure {failures})") from problem
-            sleep(pause)
+            rate_limited = isinstance(problem, HTTPError) and problem.code == 429
+            if not rate_limited:
+                _LOG.warning("%s: request failed (%s), next attempt in %.0f s", page, problem, pause)
+            progress.wait(pause)
+            if rate_limited:
+                progress.rate_limit_seconds += pause
     finally:
         part.unlink(missing_ok=True)
 
 
-def _fetch(url: str, target: Path) -> None:
-    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
-    with urlopen(request, timeout=TIMEOUT_SECONDS) as response, target.open("wb") as file:
-        size = 0
+def _log_rate_limit(page: str, error: HTTPError, body: bytes, pause: float, progress: _Progress) -> None:
+    """Logs what helps to find out which limit answered, and what happens next."""
+    shown = ("retry-after", "x-retry-in", "server", "via")
+    headers = "; ".join(
+        f"{header}: {value}"
+        for header, value in error.headers.items()
+        if header.lower() in shown or header.lower().startswith(("ratelimit", "x-ratelimit"))
+    )
+    if pause > LONGEST_RETRY_AFTER_SECONDS or progress.clock() + pause > progress.end:
+        then = f"giving up, a wait of {pause:.0f} s is too long"
+    else:
+        next_attempt = datetime.now(UTC) + timedelta(seconds=pause)
+        then = f"waiting {pause:.0f} s, next attempt at {next_attempt:%Y-%m-%d %H:%M:%S} UTC"
+    _LOG.warning(
+        "%s: HTTP 429, Retry-After %s, headers [%s], body %r; %s",
+        page,
+        error.headers.get("Retry-After", "not sent"),
+        headers,
+        " ".join(body.decode("utf-8", "replace")[:_LOGGED_BODY_CHARACTERS].split()),
+        then,
+    )
+
+
+def _error_body(error: HTTPError) -> bytes:
+    """The start of the answer of a refused request, empty if it cannot be read."""
+    try:
+        body = error.read(_CHUNK)
+        if error.headers.get("Content-Encoding") == "gzip":
+            # Not gzip.decompress: a long body is cut off above.
+            body = zlib.decompressobj(wbits=31).decompress(body, _CHUNK)
+    except (OSError, HTTPException, zlib.error):
+        return b""
+    return body
+
+
+def _fetch(url: str, target: Path) -> tuple[Any, int, int]:
+    """Writes the JSON to `target`. Returns the headers, the bytes received and the bytes of the JSON."""
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", "Accept-Encoding": "gzip"})
+    with urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        received = bytearray()
         while chunk := response.read(_CHUNK):
-            file.write(chunk)
-            size += len(chunk)
+            received += chunk
         expected = response.headers.get("Content-Length")
-        if expected is not None and size != int(expected):
-            raise ConnectionError(f"{size} of {expected} bytes received")
+        if expected is not None and len(received) != int(expected):
+            raise ConnectionError(f"{len(received)} of {expected} bytes received")
+        content: bytes | bytearray = received
+        if response.headers.get("Content-Encoding") == "gzip":
+            try:
+                content = gzip.decompress(received)
+            except (OSError, EOFError, zlib.error) as error:
+                raise ConnectionError(f"broken gzip answer: {error}") from error
+        target.write_bytes(content)
+        return response.headers, len(received), len(content)
 
 
 def _requested_pause(retry_after: str | None) -> float | None:
@@ -931,11 +1037,11 @@ def _kind_issue(price: Mapping[str, Any]) -> str | None:
 
 
 def _limit(text: Any) -> datetime | None:
-    moment = _moment(text)
+    moment = ocpi.moment(text, naive_is_utc=True)
     if text and moment is None:
         raise ValueError(f"Unreadable validity: {text}")
     return moment
 
 
 def _moment(text: Any) -> datetime | None:
-    return ocpi.moment(text, naive_is_utc=True)
+    return ocpi.changed(text, naive_is_utc=True)
