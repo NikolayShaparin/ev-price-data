@@ -312,7 +312,7 @@ def _has_dated_and_undated_energy(elements: Iterable[Mapping[str, Any]]) -> bool
 
 
 def _limit(text: Any) -> datetime | None:
-    moment = _moment(text)
+    moment = ocpi.moment(text, naive_is_utc=True)
     if text and moment is None:
         raise ValueError(f"Unreadable validity: {text}")
     return moment
@@ -320,7 +320,7 @@ def _limit(text: Any) -> datetime | None:
 
 def _moment(text: Any) -> datetime | None:
     """In OCPI a time without time zone is in UTC."""
-    return ocpi.moment(text, naive_is_utc=True)
+    return ocpi.changed(text, naive_is_utc=True)
 
 
 def _component(raw: Mapping[str, Any], conditions: Conditions, reading: Reading | None) -> PriceComponent | None:

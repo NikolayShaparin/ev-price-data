@@ -89,6 +89,11 @@ class FranceTest(unittest.TestCase):
 
 
 class PointTest(FranceTest):
+    def test_placeholder_times_are_unknown(self):
+        row = tariff_row(element(energy()), last_updated="0001-01-01T00:00:00Z")
+        self.assertIsNone(self.point(row, date_maj="0001-01-01").updated)
+        self.assertEqual(datetime(2026, 6, 30, tzinfo=ZoneInfo("Europe/Paris")), self.point(row).updated)
+
     def test_fields(self):
         self.assertEqual(
             ChargingPoint(

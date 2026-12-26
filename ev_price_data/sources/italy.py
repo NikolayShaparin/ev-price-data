@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+from .. import ocpi
 from ..download import download
 from ..model import ChargingPoint, Current
 from ..tesla import is_operated_by_tesla
@@ -310,8 +311,4 @@ def _text(value: str | None) -> str | None:
 
 
 def _moment(text: Any) -> datetime | None:
-    try:
-        moment = datetime.fromisoformat(text)
-    except (TypeError, ValueError):
-        return None
-    return moment if moment.tzinfo is not None else None
+    return ocpi.changed(text, naive_is_utc=False)

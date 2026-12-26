@@ -247,6 +247,23 @@ class PointTest(NetherlandsTest):
         self.assertEqual(datetime(2026, 6, 30, 10, tzinfo=UTC), self.point().updated)
 
 
+class PlaceholderTimeTest(NetherlandsTest):
+    """NDW writes 0001-01-01 for a time that it does not know."""
+
+    PLACEHOLDER = "0001-01-01T00:00:00Z"
+
+    def test_time_of_a_change_is_unknown(self):
+        evses = [EVSE | {"last_updated": self.PLACEHOLDER}]
+        self.assertIsNone(self.point(tariff(element(energy()), last_updated=self.PLACEHOLDER), evses=evses).updated)
+        # The time of the point stands in for that of the tariff.
+        point = self.point(tariff(element(energy()), last_updated=self.PLACEHOLDER))
+        self.assertEqual(datetime(2026, 6, 30, 10, tzinfo=UTC), point.updated)
+
+    def test_start_of_validity_stays_valid(self):
+        price = self.price(tariff(element(energy()), start_date_time=self.PLACEHOLDER))
+        self.assertIsNotNone(price)
+
+
 class ConnectorTest(NetherlandsTest):
     """Tariffs belong to connectors, but a price is shown for the whole point."""
 

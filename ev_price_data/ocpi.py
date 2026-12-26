@@ -49,6 +49,17 @@ def moment(text: Any, *, naive_is_utc: bool) -> datetime | None:
     return result.replace(tzinfo=UTC) if naive_is_utc else None
 
 
+def is_placeholder(moment: date) -> bool:
+    """Whether a source states it in place of a time that it does not know, as NDW does with 0001-01-01."""
+    return moment.year == 1
+
+
+def changed(text: Any, *, naive_is_utc: bool) -> datetime | None:
+    """Like `moment`, for the time of a change: a placeholder is None as well."""
+    result = moment(text, naive_is_utc=naive_is_utc)
+    return None if result is None or is_placeholder(result) else result
+
+
 def tariff_use(tariff_type: str | None) -> TariffUse:
     if not tariff_type:
         return TariffUse.UNSTATED

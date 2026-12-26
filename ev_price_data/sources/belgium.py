@@ -89,7 +89,7 @@ def download_files(directory: Path) -> tuple[Path, list[Path]]:
 def data_time(index_path: Path) -> datetime:
     """The `generated_at` timestamp of the export manifest."""
     manifest = _read_json(index_path)
-    moment = ocpi.moment(manifest.get("generated_at"), naive_is_utc=True)
+    moment = ocpi.changed(manifest.get("generated_at"), naive_is_utc=True)
     if moment is None:
         raise ValueError(f"Missing or unreadable generated_at in {index_path.name}")
     return moment

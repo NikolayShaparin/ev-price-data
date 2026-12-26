@@ -5,11 +5,12 @@ from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from ev_price_data import prices
 from ev_price_data.model import Approximate, ComponentKind, Current, TariffUse
 from ev_price_data.sites import build_sites
-from ev_price_data.tiles import tile_document, to_json
+from ev_price_data.tiles import tile_document, timestamp, to_json
 
 from .examples import NOW, UNITS_PER_EURO, component, point, tariff
 
@@ -106,6 +107,16 @@ class TileTest(unittest.TestCase):
         until = component("0.49", valid_until=date(2027, 1, 1))
         document = tile_document(build_sites([point(tariff(until))], NOW, UNITS_PER_EURO))
         self.assertEqual([{"price": 490000, "validUntil": "2026-12-31T23:00:00Z"}], document["tariffs"][0]["prices"])
+
+    def test_years_have_four_digits_on_every_platform(self):
+        class Unpadded(datetime):
+            """With "%Y" as on Linux."""
+
+            def strftime(self, format: str) -> str:
+                return super().strftime(format.replace("%Y", str(self.year)))
+
+        self.assertEqual("0001-01-01T00:00:00Z", timestamp(Unpadded(1, 1, 1, tzinfo=UTC)))
+        self.assertEqual("2026-07-01T12:00:05Z", timestamp(datetime(2026, 7, 1, 14, 0, 5, 9, ZoneInfo("Europe/Berlin"))))
 
     def test_lone_surrogate_in_an_id(self):
         [site] = build_sites([point(point_id="E1\ud800")], NOW, UNITS_PER_EURO)

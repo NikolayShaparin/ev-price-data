@@ -2,7 +2,7 @@ import gzip
 import json
 import tempfile
 import unittest
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -204,6 +204,12 @@ class SaveTest(unittest.TestCase):
         save(self.path, load(self.path))
         self.assertEqual(first, self.path.read_bytes())
         self.assertEqual(bytes(4), first[4:8])
+
+    def test_placeholder_time_of_an_earlier_run_is_unknown(self):
+        times = (datetime(1, 1, 1, tzinfo=UTC), NOW)
+        points = tuple(point(updated=updated) for updated in times)
+        save(self.path, History(Result(points, NOW, NOW, Counts(1, 0))))
+        self.assertEqual([None, NOW], [p.updated for p in load(self.path).good.points])
 
     def test_no_file(self):
         self.assertIsNone(load(self.path))

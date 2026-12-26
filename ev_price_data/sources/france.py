@@ -202,13 +202,18 @@ def _updated(versions: Iterable[_Version], changed_on: str, time_zone: str) -> d
     The time of the point says nothing about the age of its price.
     """
     by_use = _last_by_use(versions)
-    times = [v.updated for v in by_use[TariffUse.AD_HOC] or by_use[TariffUse.UNSTATED] if v.updated is not None]
+    times = [
+        v.updated
+        for v in by_use[TariffUse.AD_HOC] or by_use[TariffUse.UNSTATED]
+        if v.updated is not None and not ocpi.is_placeholder(v.updated)
+    ]
     if times:
         return max(times)
     try:
-        return datetime.combine(date.fromisoformat(changed_on.strip()), time(), ZoneInfo(time_zone))
+        day = date.fromisoformat(changed_on.strip())
     except ValueError:
         return None
+    return None if ocpi.is_placeholder(day) else datetime.combine(day, time(), ZoneInfo(time_zone))
 
 
 def _last_by_use(versions: Iterable[_Version]) -> dict[TariffUse, list[_Version]]:

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
 
 from .model import ChargingPoint, Conditions, PriceComponent, RawTariff
+from .ocpi import is_placeholder
 
 FORMAT_VERSION = 1
 MAX_AGE = timedelta(days=14)
@@ -200,7 +201,7 @@ def load(path: Path) -> History | None:
 
         decoders = [tariffs_at if name == "tariffs" else _decoder(hints[name]) for name in names]
         points = tuple(
-            ChargingPoint(**{n: d(v) for n, d, v in zip(names, decoders, row, strict=True)})
+            _without_placeholder(ChargingPoint(**{n: d(v) for n, d, v in zip(names, decoders, row, strict=True)}))
             for row in document["points"]
         )
         good = Result(
@@ -226,6 +227,13 @@ def load(path: Path) -> History | None:
         RecursionError,
     ) as error:
         raise HistoryError(f"{path.name} is damaged: {type(error).__name__}: {error}") from error
+
+
+def _without_placeholder(point: ChargingPoint) -> ChargingPoint:
+    """Earlier runs have saved placeholder times as if they were real."""
+    if point.updated is None or not is_placeholder(point.updated):
+        return point
+    return replace(point, updated=None)
 
 
 def _to_json(value: Any) -> str:

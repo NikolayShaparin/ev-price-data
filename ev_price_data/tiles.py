@@ -95,7 +95,10 @@ def _millionths(amount: Decimal) -> int:
 
 
 def timestamp(moment: datetime | None) -> str | None:
-    return None if moment is None else moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if moment is None:
+        return None
+    # Not strftime: on Linux its "%Y" does not fill a year before 1000 up to four digits.
+    return moment.astimezone(UTC).replace(tzinfo=None).isoformat(timespec="seconds") + "Z"
 
 
 def without_none(**fields: Any) -> Record:
