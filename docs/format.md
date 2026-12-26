@@ -381,4 +381,4 @@ All others belong in the details: `minute` and `charging` with a higher `after` 
 
 **Live status**
 
-`ids` are written as in the source's own live status. Before comparing, remove everything except ASCII letters and digits on both sides and ignore case. The number of IDs can be lower than `points`.
+`ids` are written as in the source's own live status. Those of the source `sfoe` have the form `country/party/location/uid`; the app uses it to ask for the live status, so it does not change without a new schema version. Before comparing, remove everything except ASCII letters and digits on both sides and ignore case. The number of IDs can be lower than `points`.

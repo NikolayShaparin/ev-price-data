@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from collections import Counter
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -15,7 +16,7 @@ from ev_price_data.duplicates import without_duplicates
 from ev_price_data.model import ChargingPoint, ComponentKind, Current, Tariff, TariffUse, Tax
 from ev_price_data.prices import price_of
 from ev_price_data.sources import germany
-from ev_price_data.sources.germany import ENABLED_SUB_SOURCES, download_files, read_points
+from ev_price_data.sources.germany import ENABLED_SUB_SOURCES, download_files, read_points, with_current_rules
 
 from .examples import point, tariff as raw_tariff
 
@@ -600,6 +601,48 @@ class GermanyTest(unittest.TestCase):
             for operator in ("reev GmbH", "Allego", "Vattenfall InCharge"):
                 with self.subTest(source=source, operator=operator):
                     self.assertEqual(self.priced(0.5, operator, source=source), Decimal("0.5950"))
+
+    def test_old_price_ends_when_an_announced_change_takes_effect(self) -> None:
+        before = datetime(2026, 12, 31, 22, 59, tzinfo=UTC)
+        after = datetime(2026, 12, 31, 23, tzinfo=UTC)
+        stuttgart = "Stadtwerke Stuttgart GmbH"
+        for power_type, old, new in (("AC_3_PHASE", "0.49", "0.52"), ("DC", "0.59", "0.62")):
+            for source in ("datex2_chargecloud", "datex2_e_clearing_net"):
+                with self.subTest(power_type=power_type, source=source):
+                    options = {"power_type": power_type, "source": source}
+                    net = float(Decimal(old) / Decimal("1.19"))
+                    self.assertEqual(self.priced(net, stuttgart, now=before, **options), Decimal(old))
+                    self.assertIsNone(self.priced(net, stuttgart, now=after, **options))
+                    net = float(Decimal(new) / Decimal("1.19"))
+                    self.assertEqual(self.priced(net, stuttgart, now=after, **options), Decimal(new))
+
+    def test_announced_change_concerns_only_its_operator(self) -> None:
+        after = datetime(2027, 1, 1, 12, tzinfo=UTC)
+        partner = "Flughafen Stuttgart Gesellschaft mit beschränkter Haftung"
+        self.assertEqual(self.priced(0.4958, partner, source="datex2_chargecloud", now=after), Decimal("0.5900"))
+
+    def test_announced_change_applies_to_an_earlier_result_used_again(self) -> None:
+        source = "datex2_chargecloud"
+        offer = tariff("1", source, component(0.59, tax_included=True))
+        [point] = self.read(
+            tariffs=[offer],
+            associations=[association("1", source, "1001")],
+            locations={source: [location("L1", source, operator_name="Stadtwerke Stuttgart GmbH")]},
+        )
+        # As stored by a run from before the rule existed.
+        stored = replace(point, tariffs=tuple(replace(t, valid_until=None) for t in point.tariffs))
+        problems: Counter[str] = Counter()
+        [again] = with_current_rules([stored], problems)
+        self.assertEqual(again, point)
+        self.assertEqual(list(with_current_rules([again], problems)), [again])
+        self.assertIsNotNone(price_of(again, datetime(2026, 12, 31, 12, tzinfo=UTC), {}))
+        self.assertIsNone(price_of(again, datetime(2027, 1, 1, 12, tzinfo=UTC), {}))
+
+    def test_ewe_prices_are_unknown(self) -> None:
+        for operator, evse_id in (("DE*EWE", "DE*EWE*E1"), ("EWE Go", "DE*XXX*E1"), ("Some name", "DE*EWE*E1")):
+            with self.subTest(operator=operator, evse_id=evse_id):
+                self.assertIsNone(self.priced(0.7143, operator, evse_id=evse_id, source="datex2_ewe"))
+                self.assertEqual(self.problems["point: price of EWE Go doubted"], 1)
 
     def kept(self, positions: dict[str, tuple[float, float]]) -> list[str]:
         """The names of the positions whose points are read."""

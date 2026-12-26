@@ -130,7 +130,32 @@ _DOUBTED_PRICES = (
     _Doubted("Westfalen", ("DEWAG",), (), Current.DC),
     # 0.833 against 0.49 at eight sites, and too high at the others too as far as known.
     _Doubted("Citywatt", ("DECIW", "DECWC"), ("citywatt",), Current.DC),
+    # Read on 2026-12-26 from datex2_ewe: DC 0.85, while EWE's own pages state both 0.52 and 0.84.
+    _Doubted("EWE Go", ("DEEWE",), ("de*ewe", "ewe go")),
 )
+
+
+class _Announced(NamedTuple):
+    """A price including VAT that an operator has announced to change."""
+
+    operator: str
+    """The whole name, in any case."""
+    current: Current
+    """A point of unknown current counts as this one."""
+    price: Decimal
+    """The old price in EUR/kWh."""
+    until: date
+    """The first local day on which the old price is no longer valid."""
+
+
+# A tariff that states the old price ends on that day. Whatever other price the source states is used as usual.
+# The partners in Stadtwerke Stuttgart's network, such as the airport, have other names and prices of their own.
+_ANNOUNCED_CHANGES = (
+    # To 0.52 (AC) and 0.62 (DC), as read on 2026-12-26 in search results from the operator's page.
+    _Announced("Stadtwerke Stuttgart GmbH", Current.AC, Decimal("0.49"), date(2027, 1, 1)),
+    _Announced("Stadtwerke Stuttgart GmbH", Current.DC, Decimal("0.59"), date(2027, 1, 1)),
+)
+_ROUNDING = Decimal("0.005")
 
 
 class _Confirmed(NamedTuple):
@@ -496,7 +521,33 @@ def _with_price_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingP
     if (doubted := _doubted_operator(point)) is not None:
         problems[f"point: price of {doubted} doubted"] += 1
         trusted = False
-    return point if trusted else replace(point, tariffs=(_UNKNOWN_TARIFF,))
+    return _with_announced_end(point, problems) if trusted else replace(point, tariffs=(_UNKNOWN_TARIFF,))
+
+
+def _with_announced_end(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
+    """The point with each tariff that states an old price of `_ANNOUNCED_CHANGES` ending when that price does."""
+    name = (point.operator or "").casefold()
+    for change in _ANNOUNCED_CHANGES:
+        if name != change.operator.casefold() or point.current not in (None, change.current):
+            continue
+        # A limit and not a check of today's date, because an earlier result can be published later.
+        end = datetime.combine(change.until, day_time(), ZoneInfo(point.time_zone))
+        tariffs = tuple(
+            replace(t, valid_until=_earlier(t.valid_until, end)) if _states(point, t, change.price) else t
+            for t in point.tariffs
+        )
+        if tariffs != point.tariffs:
+            problems[f"point: price of {change.operator} ends on {change.until}"] += 1
+            point = replace(point, tariffs=tariffs)
+    return point
+
+
+def _states(point: ChargingPoint, tariff: RawTariff, price: Decimal) -> bool:
+    """Whether the tariff can apply without a contract and has this price per kWh, including VAT."""
+    if tariff.use not in _WITHOUT_CONTRACT:
+        return False
+    amounts = (_with_vat(point, tariff, c) for c in tariff.components if c.kind is ComponentKind.ENERGY)
+    return any(amount is not None and abs(amount - price) < _ROUNDING for amount in amounts)
 
 
 def _with_confirmed_price(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
