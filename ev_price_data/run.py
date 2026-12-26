@@ -261,8 +261,8 @@ def _fetch_belgium(directory: Path, problems: Counter[str], _now: datetime) -> t
 def _fetch_italy(
     directory: Path, problems: Counter[str], _now: datetime, others_done: threading.Event | None = None
 ) -> tuple[list[ChargingPoint], datetime]:
-    data_file = italy.download_file(directory, others_done)
-    return list(italy.read_points(data_file, problems)), italy.data_time(data_file)
+    data_files = italy.download_files(directory, others_done)
+    return list(italy.read_points(data_files, problems)), italy.data_time(data_files)
 
 
 def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:

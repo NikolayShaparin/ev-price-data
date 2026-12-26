@@ -1,6 +1,8 @@
 """Italy, San Marino and Vatican City: the charging stations of OpenStreetMap, without prices.
 
-One query to an Overpass API server, about 10,000 elements and 5 MB. Price tags are not
+Read from an Overpass API server, about 10,000 elements and 5 MB. One query for all of it is mostly
+refused by the busy server or runs out of time, so it is asked in small parts, one after another:
+San Marino with Vatican City, and Italy in strips of latitude. Price tags are not
 read, so the points have no tariffs. OpenStreetMap has no live status either.
 """
 
@@ -10,8 +12,8 @@ import logging
 import re
 import threading
 import time
-from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections import Counter, deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -29,21 +31,37 @@ SOURCE = "osm"
 # for it: if it fails, the history of this source is used.
 SERVER_URL = "https://overpass.private.coffee/api/interpreter"
 USER_AGENT = "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)"
-# A busy server refuses the query at once, without running it, so asking again costs it little. These are
-# the pauses in seconds after such refusals. Patiently, it is asked every 5 minutes for an hour.
-_PAUSES = (10, 20, 30)
-_PATIENT_PAUSES = (300,) * 12
-# After any other failure the server may have run the query, which is expensive for it, so such a
-# failure is repeated only once.
-_OTHER_PAUSE = 10
+# A busy server refuses a query at once, without running it, so asking again costs it little. A pause is
+# never shorter than this, or than the server asks for.
+_PAUSE = 10
+# Patiently, after this many refusals the pauses become longer, to spare the server.
+_QUICK_REFUSALS = 60
+_SLOW_PAUSE = 60
+# After any other failure the server may have run the query, which is expensive for it, so each part
+# may fail in such a way only once more.
+_OTHER_FAILURES = 2
+_NEXT_PART_PAUSE = 2
+# For all parts together.
+_SECONDS = 180
+_PATIENT_SECONDS = 3600
 _LOG = logging.getLogger(f"ev_price_data.{SOURCE}")
-_COUNTRIES = ("SM", "VA", "IT")
+# The southern and northern edges of the strips, with about equal numbers of stations in each. The
+# outermost edges are outside Italy.
+_LATITUDES = (35.0, 40.836, 42.768, 44.134, 44.981, 45.472, 45.653, 45.898, 47.5)
+# The countries of each part.
+_PARTS = (("SM", "VA"), *((("IT",),) * (len(_LATITUDES) - 1)))
 # The answer does not say to which area an element belongs, so each area is followed by a count,
-# which separates the parts. It also shows that a part is complete.
-QUERY = "[out:json][timeout:120];" + "".join(
-    f'area["ISO3166-1"="{country}"][admin_level=2];'
-    'nwr["amenity"="charging_station"](area);out meta center;out count;'
-    for country in _COUNTRIES
+# which separates the countries. It also shows that a part is complete.
+_HEAD = "[out:json][timeout:60];"
+_STATIONS = 'nwr["amenity"="charging_station"]'
+_OUTPUT = "out meta center;out count;"
+QUERIES = (
+    _HEAD
+    + "".join(f'area["ISO3166-1"="{country}"][admin_level=2];{_STATIONS}(area);{_OUTPUT}' for country in _PARTS[0]),
+    *(
+        f'{_HEAD}area["ISO3166-1"="IT"][admin_level=2]->.a;{_STATIONS}({south},6.3,{north},19.0)(area.a);{_OUTPUT}'
+        for south, north in itertools.pairwise(_LATITUDES)
+    ),
 )
 TIME_ZONE = "Europe/Rome"
 
@@ -80,71 +98,105 @@ class _Skip(Exception):
     """The element cannot be used, for the reason given."""
 
 
-def download_file(
+def download_files(
     directory: Path,
     others_done: threading.Event | None = None,
     *,
     sleep: Callable[[float], None] = time.sleep,
-) -> Path:
-    """Sends the query and returns the path of the answer. It is checked only when it is read.
+    clock: Callable[[], float] = time.monotonic,
+) -> list[Path]:
+    """Reads all parts and returns the paths of their answers, in the order of `QUERIES`.
 
-    A server that is too busy is asked again after a pause. With `others_done`, it is asked patiently,
-    but only until that is set: then one last time.
+    A part is checked when it arrives, and one that has arrived is not asked again. A part that is
+    refused or fails is asked again later, until the time limit. With `others_done`, the server is
+    asked patiently, but once that is set, only as long as the parts arrive. Raises DownloadError
+    unless all parts arrive.
     """
-    target = directory / "charging_stations.json"
-    form = urlencode({"data": QUERY}).encode("ascii")
+    targets = [directory / f"charging_stations_{number}.json" for number in range(1, len(QUERIES) + 1)]
     address = urlsplit(SERVER_URL)
     name = f"{address.hostname}{address.path}"
-    pauses = _PAUSES if others_done is None else _PATIENT_PAUSES
-    refusals, repeated, last = 0, False, False
-    for attempt in itertools.count(1):
+    limit = _SECONDS if others_done is None else _PATIENT_SECONDS
+    end = clock() + limit
+    waiting = deque(range(len(QUERIES)))
+    failures: Counter[int] = Counter()
+    requests = refusals = 0
+    problem: BaseException | None = None
+    status: int | None = None
+
+    def given_up(reason: object) -> DownloadError:
+        arrived = len(QUERIES) - len(waiting)
+        message = f"{SERVER_URL}: {reason} ({arrived} of {len(QUERIES)} parts arrived, {requests} requests)"
+        return DownloadError(message, status)
+
+    while True:
+        part = waiting.popleft()
+        requests += 1
+        started = clock()
+        failed = False
         try:
-            download(SERVER_URL, target, data=form, user_agent=USER_AGENT, attempts=1)
-            return target
-        except DownloadError as error:
-            problem = error.__cause__ or error
-            requested = error.requested_pause or 0
-            refused = error.status == 429 or (error.status == 504 and "too busy" in error.body.lower())
+            form = urlencode({"data": QUERIES[part]}).encode("ascii")
+            download(SERVER_URL, targets[part], data=form, user_agent=USER_AGENT, attempts=1)
+            elements = len(_part(targets[part], _PARTS[part])[1])
+        except (DownloadError, ValueError) as error:
+            failed = True
+            waiting.append(part)
+            requested, refused = 0.0, False
+            problem, status = error, None
+            if isinstance(error, DownloadError):
+                problem, status = error.__cause__ or error, error.status
+                requested = error.requested_pause or 0
+                refused = status == 429 or (status == 504 and "too busy" in error.body.lower())
             if refused:
-                give_up = refusals == len(pauses)
-            else:
-                give_up = repeated or (error.status is not None and error.status < 500)
-            if last or give_up or requested > LONGEST_PAUSE_SECONDS:
-                message = f"{SERVER_URL}: {problem} (attempt {attempt})"
-                raise DownloadError(message, error.status) from problem
-            if refused:
-                pause = max(pauses[refusals], requested)
                 refusals += 1
+                final = False
             else:
-                pause = max(_OTHER_PAUSE, requested)
-                repeated = True
-            status = "none" if error.status is None else error.status
-            _LOG.info("%s: retry in %.0f s, status %s, %s, attempt %d", name, pause, status, problem, attempt)
-            if others_done is None or not refused:
-                sleep(pause)
-                last = others_done is not None and others_done.is_set()
-                continue
+                failures[part] += 1
+                final = failures[part] == _OTHER_FAILURES or (status is not None and status < 500)
+            if final or requested > LONGEST_PAUSE_SECONDS or (others_done is not None and others_done.is_set()):
+                raise given_up(problem) from problem
             # The part of the pause that is kept even if the other sources are read.
-            least = max(_PAUSES[0], requested)
+            least = pause = max(_PAUSE, requested)
+            if refused and others_done is not None and refusals > _QUICK_REFUSALS:
+                pause = max(_SLOW_PAUSE, least)
+        else:
+            arrived = len(QUERIES) - len(waiting)
+            _LOG.info(
+                "%s: part %d of %d arrived, %d elements, %.1f s, %d of %d parts read",
+                name, part + 1, len(QUERIES), elements, clock() - started, arrived, len(QUERIES),
+            )  # fmt: skip
+            if not waiting:
+                return targets
+            least = pause = _NEXT_PART_PAUSE
+
+        if clock() + pause > end:
+            last = "" if problem is None else f", last problem: {problem}"
+            raise given_up(f"not finished within {limit} s{last}") from problem
+        if failed:
+            _LOG.info(
+                "%s: part %d of %d %s, retry in %.0f s, status %s, %s, %d of %d parts read, request %d",
+                name, part + 1, len(QUERIES), "refused" if refused else "failed", pause,
+                "none" if status is None else status, problem, len(QUERIES) - len(waiting), len(QUERIES), requests,
+            )  # fmt: skip
+        if others_done is None or pause == least:
+            sleep(pause)
+        else:
             sleep(least)
-            last = others_done.wait(pause - least)
-            if last:
-                _LOG.info("%s: the other sources are read, asking one last time", name)
-    raise AssertionError("unreachable")
+            if others_done.wait(pause - least):
+                _LOG.info("%s: the other sources are read, going on only as long as the parts arrive", name)
 
 
-def data_time(path: Path) -> datetime:
-    """The moment to which the data of the answer refers."""
-    return _answer(path)[0]
+def data_time(paths: Sequence[Path]) -> datetime:
+    """The moment to which the data of all parts refers, that of the oldest one."""
+    return _answers(paths)[0]
 
 
-def read_points(path: Path, problems: Counter[str]) -> Iterator[ChargingPoint]:
-    """All usable charging points, those of Tesla included.
+def read_points(paths: Sequence[Path], problems: Counter[str]) -> Iterator[ChargingPoint]:
+    """All usable charging points of all parts, those of Tesla included.
 
-    Elements that are left out are counted in `problems` by reason. Raises ValueError if the answer
-    is not complete.
+    Elements that are left out are counted in `problems` by reason. Raises ValueError if a part is
+    missing or not complete.
     """
-    elements = _answer(path)[1]
+    elements = _answers(paths)[1]
     listed = {(e.raw.get("type"), e.raw.get("id")) for e in elements}
     for element in elements:
         try:
@@ -153,7 +205,20 @@ def read_points(path: Path, problems: Counter[str]) -> Iterator[ChargingPoint]:
             problems[str(reason)] += 1
 
 
-def _answer(path: Path) -> tuple[datetime, list[_Element]]:
+def _answers(paths: Sequence[Path]) -> tuple[datetime, list[_Element]]:
+    moments: list[datetime] = []
+    elements: dict[tuple[Any, Any], _Element] = {}
+    for path, countries in zip(paths, _PARTS, strict=True):
+        moment, of_part = _part(path, countries)
+        moments.append(moment)
+        # An element can be in two strips. The first one counts.
+        for element in of_part:
+            elements.setdefault((element.raw.get("type"), element.raw.get("id")), element)
+    return min(moments), list(elements.values())
+
+
+def _part(path: Path, expected: Sequence[str]) -> tuple[datetime, list[_Element]]:
+    """The data time and the elements of the answer for one part, with the countries `expected`."""
     with path.open("rb") as file:
         answer = json.load(file)
     if not isinstance(answer, dict):
@@ -169,24 +234,26 @@ def _answer(path: Path) -> tuple[datetime, list[_Element]]:
     if moment.tzinfo is None:
         raise ValueError("Data time without time zone")
 
-    elements: dict[tuple[Any, Any], _Element] = {}
-    countries = iter(_COUNTRIES)
+    elements: list[_Element] = []
+    countries = iter(expected)
     country = next(countries)
     size = 0
-    for entry in entries:
-        if entry.get("type") != "count":
-            tags = entry.get("tags") or {}
-            elements.setdefault((entry.get("type"), entry.get("id")), _Element(country or "", entry, tags))
-            size += 1
-            continue
-        if country is None or int(entry["tags"]["total"]) != size:
-            raise ValueError("The parts of the answer do not match their counts")
-        if country == "IT" and not size:
-            raise ValueError("No element in Italy")
-        country, size = next(countries, None), 0
+    try:
+        for entry in entries:
+            if entry.get("type") != "count":
+                elements.append(_Element(country or "", entry, entry.get("tags") or {}))
+                size += 1
+                continue
+            if country is None or int(entry["tags"]["total"]) != size:
+                raise ValueError("The parts of the answer do not match their counts")
+            if country == "IT" and not size:
+                raise ValueError("No element in Italy")
+            country, size = next(countries, None), 0
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError("The answer has an unreadable element") from error
     if country is not None or size:
         raise ValueError("The answer is incomplete")
-    return moment, list(elements.values())
+    return moment, elements
 
 
 def _points(element: _Element, listed: set[tuple[Any, Any]]) -> list[ChargingPoint]:

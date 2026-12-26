@@ -989,14 +989,14 @@ class PatientTest(unittest.TestCase):
         [adapter] = [a for a in run.MAIN_ADAPTERS if a.name == "osm"]
         event = threading.Event()
         with (
-            patch.object(run.italy, "download_file") as download_file,
+            patch.object(run.italy, "download_files") as download_files,
             patch.object(run.italy, "read_points", return_value=[]),
             patch.object(run.italy, "data_time", return_value=NOW),
         ):
             assert adapter.fetch_patiently is not None
             adapter.fetch_patiently(self.root, Counter(), NOW, event)
             adapter.fetch(self.root, Counter(), NOW)
-        self.assertEqual([(self.root, event), (self.root, None)], [c.args for c in download_file.call_args_list])
+        self.assertEqual([(self.root, event), (self.root, None)], [c.args for c in download_files.call_args_list])
 
 
 class MainTest(unittest.TestCase):

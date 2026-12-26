@@ -140,9 +140,10 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(503, raised.exception.status)
         self.assertEqual([5], self.pauses)
 
-    def test_timeout_outlasts_the_time_limit_of_the_overpass_query(self):
-        [limit] = re.findall(r"\[timeout:(\d+)\]", italy.QUERY)
-        self.assertGreater(TIMEOUT_SECONDS, int(limit))
+    def test_timeout_outlasts_the_time_limit_of_the_overpass_queries(self):
+        for query in italy.QUERIES:
+            [limit] = re.findall(r"\[timeout:(\d+)\]", query)
+            self.assertGreater(TIMEOUT_SECONDS, int(limit))
 
     def test_incomplete_file_is_loaded_again(self):
         self.download((200, {"Content-Length": "100"}, b"part"), COMPLETE)

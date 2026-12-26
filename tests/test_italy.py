@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -32,24 +33,43 @@ def count(total: int) -> dict[str, Any]:
     return {"type": "count", "id": 0, "tags": {"total": str(total)}}
 
 
-def answer(*italian: dict[str, Any], san_marino: tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
+def answer(*countries: tuple[dict[str, Any], ...], moment: str = "2026-06-30T12:00:00Z") -> dict[str, Any]:
+    """The answer for one part, with the elements of each of its countries."""
     return {
-        "osm3s": {"timestamp_osm_base": "2026-06-30T12:00:00Z"},
-        "elements": [*san_marino, count(len(san_marino)), count(0), *italian, count(len(italian))],
+        "osm3s": {"timestamp_osm_base": moment},
+        "elements": [entry for elements in countries for entry in (*elements, count(len(elements)))],
     }
 
 
+STRIPS = len(italy.QUERIES) - 1
+
+
+def parts(
+    *italian: dict[str, Any], san_marino: tuple[dict[str, Any], ...] = (), strips: dict[int, Any] | None = None
+) -> list[Any]:
+    """The answers for all parts. `italian` are in the first strip, `strips` replaces whole answers."""
+    others = [answer((node(1000 + n),)) for n in range(STRIPS)]
+    others[0] = answer(italian or (node(1000),))
+    for number, content in (strips or {}).items():
+        others[number] = content
+    return [answer(san_marino, ()), *others]
+
+
 class ItalyTest(unittest.TestCase):
-    def path(self, content: Any) -> Path:
+    def paths(self, contents: list[Any]) -> list[Path]:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        path = Path(directory.name, "answer.json")
-        path.write_text(json.dumps(content), encoding="utf-8")
-        return path
+        paths = [Path(directory.name, f"{number}.json") for number in range(len(contents))]
+        for path, content in zip(paths, contents):
+            path.write_text(json.dumps(content), encoding="utf-8")
+        return paths
 
-    def read(self, *elements: dict[str, Any], **parts: Any) -> list[ChargingPoint]:
+    def read(self, *elements: dict[str, Any], **other: Any) -> list[ChargingPoint]:
+        """The points of the given elements, without those that fill the other strips."""
         self.problems: Counter[str] = Counter()
-        return list(italy.read_points(self.path(answer(*elements, **parts)), self.problems))
+        points = italy.read_points(self.paths(parts(*elements, **other)), self.problems)
+        fillers = {f"node/{1000 + n}" for n in range(STRIPS)}
+        return [p for p in points if p.point_id not in fillers]
 
     def outlets(self, **tags: str) -> list[tuple[float | None, Current | None]]:
         return [(p.power_kw, p.current) for p in self.read(node(**tags))]
@@ -79,12 +99,19 @@ class ItalyTest(unittest.TestCase):
         self.assertEqual(["SM", "IT"], [p.country for p in points])
         self.assertEqual((44.0, 10.0, "way/2"), (points[1].latitude, points[1].longitude, points[1].point_id))
 
+    def test_element_of_two_strips_is_used_once(self) -> None:
+        points = self.read(node(1), node(2), san_marino=(node(2),), strips={5: answer((node(1), node(3)))})
+        expected = [("SM", "node/2"), ("IT", "node/1"), ("IT", "node/3")]
+        self.assertEqual(expected, [(p.country, p.point_id) for p in points])
+
     def test_prices_are_ignored(self) -> None:
         [point] = self.read(node(charge="0.50 EUR/kWh", fee="yes"))
         self.assertEqual((), point.tariffs)
 
-    def test_data_time(self) -> None:
-        self.assertEqual(datetime(2026, 6, 30, 12, tzinfo=UTC), italy.data_time(self.path(answer(node()))))
+    def test_data_time_is_that_of_the_oldest_part(self) -> None:
+        older = answer((node(1),), moment="2026-06-30T11:00:00Z")
+        paths = self.paths(parts(strips={3: older}))
+        self.assertEqual(datetime(2026, 6, 30, 11, tzinfo=UTC), italy.data_time(paths))
 
     def test_element_without_timestamp(self) -> None:
         element = node()
@@ -92,21 +119,44 @@ class ItalyTest(unittest.TestCase):
         self.assertIsNone(self.read(element)[0].updated)
 
     def test_failed_answers(self) -> None:
-        complete = answer(node(1), node(2))
+        complete = answer((node(1), node(2)))
         cases = {
+            "not an object": [],
             "remark": complete | {"remark": "runtime error: Query timed out"},
             "no data time": complete | {"osm3s": {}},
             "element missing": complete | {"elements": complete["elements"][1:]},
-            "count does not match": complete | {"elements": complete["elements"][:2] + complete["elements"][3:]},
-            "last count missing": complete | {"elements": complete["elements"][:-1]},
-            "nothing in Italy": answer(),
+            "count missing": complete | {"elements": complete["elements"][:-1]},
+            "unreadable element": complete | {"elements": ["x", count(1)]},
+            "nothing in the strip": answer(()),
             "no elements at all": complete | {"elements": []},
         }
         for name, content in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
-                list(italy.read_points(self.path(content), Counter()))
+                list(italy.read_points(self.paths(parts(strips={2: content})), Counter()))
             with self.subTest(name), self.assertRaises(ValueError):
-                italy.data_time(self.path(content))
+                italy.data_time(self.paths(parts(strips={2: content})))
+
+    def test_incomplete_set_of_parts(self) -> None:
+        paths = self.paths(parts())[:-1]
+        with self.assertRaises(ValueError):
+            list(italy.read_points(paths, Counter()))
+        with self.assertRaises(ValueError):
+            italy.data_time(paths)
+
+    def test_strips_cover_italy(self) -> None:
+        boxes = [
+            [float(edge) for edge in re.search(r"\(([\d.]+),([\d.]+),([\d.]+),([\d.]+)\)", query).groups()]
+            for query in italy.QUERIES[1:]
+        ]
+        self.assertEqual(8, len(boxes))
+        self.assertLessEqual(boxes[0][0], 35.3)
+        self.assertGreaterEqual(boxes[-1][2], 47.2)
+        for number, (south, west, north, east) in enumerate(boxes):
+            self.assertLess(south, north)
+            self.assertLessEqual(west, 6.6)
+            self.assertGreaterEqual(east, 18.6)
+            if number:
+                self.assertEqual(boxes[number - 1][2], south)
 
     def test_left_out(self) -> None:
         cases = {
@@ -141,6 +191,9 @@ class ItalyTest(unittest.TestCase):
         relation = node(3) | {"type": "relation", "center": {"lat": 45.0, "lon": 9.0}}
         relation["members"] = [{"type": "node", "ref": 1}]
         self.assertEqual(["node/1"], [p.point_id for p in self.read(node(1), relation)])
+        # Also if the members are in another part.
+        points = self.read(relation, strips={4: answer((node(1),))})
+        self.assertEqual(["node/1"], [p.point_id for p in points])
 
     def test_tesla(self) -> None:
         for tags in (
@@ -220,16 +273,6 @@ class ItalyTest(unittest.TestCase):
         self.assertEqual(2, len(self.read(node(ref__EU__EVSE="IT*AAA*E1, IT*AAA*E2"))))
         self.assertIsNone(self.read(node(ref__EU__EVSE="???"))[0].evse_id)
 
-    def test_download(self) -> None:
-        with mock.patch.object(italy, "download") as download:
-            target = italy.download_file(Path("raw"))
-        [call] = download.call_args_list
-        self.assertEqual(("https://overpass.private.coffee/api/interpreter", target), call.args)
-        self.assertEqual([italy.QUERY], parse_qs(call.kwargs["data"].decode("ascii"))["data"])
-        self.assertEqual(
-            "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)", call.kwargs["user_agent"]
-        )
-        self.assertEqual(1, call.kwargs["attempts"])
 
 
 def refused(status: int = 504, *, pause: float | None = 10, body: str = "The server is probably Too Busy") -> DownloadError:
@@ -246,88 +289,167 @@ class OthersDone:
     def __init__(self, set_at: int | None = None) -> None:
         self.set_at = set_at
         self.waits: list[float] = []
+        self.passed: Any = None
+        """Told how long each wait is, to move a clock."""
 
     def wait(self, seconds: float) -> bool:
         self.waits.append(seconds)
+        if self.passed is not None:
+            self.passed(seconds)
         return self.is_set()
 
     def is_set(self) -> bool:
         return self.set_at is not None and len(self.waits) >= self.set_at
 
 
-class RepeatTest(unittest.TestCase):
-    def ask(self, *answers: DownloadError | None, others_done: Any = None) -> str:
-        """The answers in their order, None for success. Returns "done" or the message of the error."""
+class DownloadTest(unittest.TestCase):
+    def ask(
+        self,
+        *answers: Any,
+        others_done: Any = None,
+        lasting: float = 0,
+    ) -> str:
+        """The answers to the requests in their order: an error, the content of an answer, or None for a
+        complete part. Returns "done" or the message of the error.
+        """
         self.pauses: list[float] = []
-        with mock.patch.object(italy, "download", side_effect=list(answers)) as download:
+        self.asked: list[int] = []
+        self.now = 0.0
+        remaining = list(answers)
+
+        def download(url: str, target: Path, *, data: bytes, **_: Any) -> None:
+            [query] = parse_qs(data.decode("ascii"))["data"]
+            number = italy.QUERIES.index(query)
+            self.asked.append(number + 1)
+            self.now += lasting
+            content = remaining.pop(0)
+            if isinstance(content, DownloadError):
+                raise content
+            if content is None:
+                content = parts()[number]
+            target.write_text(content if isinstance(content, str) else json.dumps(content), encoding="utf-8")
+
+        def sleep(seconds: float) -> None:
+            self.pauses.append(seconds)
+            self.now += seconds
+
+        def passed(seconds: float) -> None:
+            self.now += seconds
+
+        if isinstance(others_done, OthersDone):
+            others_done.passed = passed
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        with mock.patch.object(italy, "download", side_effect=download):
             try:
-                italy.download_file(Path("raw"), others_done, sleep=self.pauses.append)
+                self.paths = italy.download_files(
+                    Path(directory.name), others_done, sleep=sleep, clock=lambda: self.now
+                )
                 result = "done"
             except DownloadError as error:
                 result = str(error)
-        self.assertEqual(len(answers), download.call_count)
+        self.assertEqual([], remaining)
         return result
 
-    def test_refusals_then_success(self) -> None:
+    def test_parts_one_after_another(self) -> None:
         with self.assertLogs("ev_price_data.osm", "INFO") as logs:
-            self.assertEqual("done", self.ask(refused(), refused(429, body=""), refused(pause=None), None))
-        self.assertEqual([10, 20, 30], self.pauses)
+            self.assertEqual("done", self.ask(*[None] * 9))
+        self.assertEqual(list(range(1, 10)), self.asked)
+        self.assertEqual([2] * 8, self.pauses)
+        self.assertEqual(9, len(set(self.paths)))
+        self.assertEqual(9, len(list(italy.read_points(self.paths, Counter()))) + 1)
         self.assertEqual(
-            "overpass.private.coffee/api/interpreter: retry in 10 s, status 504, refused, attempt 1",
-            logs.records[0].getMessage(),
+            "overpass.private.coffee/api/interpreter: part 2 of 9 arrived, 1 elements, 0.0 s, 2 of 9 parts read",
+            logs.records[1].getMessage(),
         )
 
-    def test_refusals_exhausted(self) -> None:
-        self.assertIn("(attempt 4)", self.ask(*[refused()] * 4))
-        self.assertEqual([10, 20, 30], self.pauses)
+    def test_request(self) -> None:
+        with mock.patch.object(italy, "download", side_effect=failed(400)) as download, self.assertRaises(DownloadError):
+            italy.download_files(Path("raw"))
+        [call] = download.call_args_list
+        self.assertEqual("https://overpass.private.coffee/api/interpreter", call.args[0])
+        self.assertEqual([italy.QUERIES[0]], parse_qs(call.kwargs["data"].decode("ascii"))["data"])
+        self.assertEqual(
+            "ev-price-data/1.0 (+https://github.com/NikolayShaparin/ev-price-data)", call.kwargs["user_agent"]
+        )
+        self.assertEqual(1, call.kwargs["attempts"])
 
-    def test_requested_pause(self) -> None:
-        self.assertEqual("done", self.ask(refused(pause=45), None))
-        self.assertEqual([45], self.pauses)
-        self.ask(refused(pause=LONGEST_PAUSE_SECONDS + 1))
-        self.ask(failed(), refused(429, pause=LONGEST_PAUSE_SECONDS + 1))
-        self.assertEqual([10], self.pauses)
+    def test_only_the_missing_part_is_asked_again(self) -> None:
+        with self.assertLogs("ev_price_data.osm", "INFO") as logs:
+            self.assertEqual("done", self.ask(None, refused(), *[None] * 8))
+        self.assertEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 2], self.asked)
+        self.assertEqual([2, 10, *[2] * 7], self.pauses)
+        self.assertEqual(
+            "overpass.private.coffee/api/interpreter: part 2 of 9 refused, retry in 10 s, status 504, refused,"
+            " 1 of 9 parts read, request 2",
+            logs.records[1].getMessage(),
+        )
 
-    def test_other_failures_are_repeated_once(self) -> None:
-        for answer in (failed(), failed(None), failed(504)):
-            with self.subTest(status=answer.status):
-                self.assertEqual("done", self.ask(answer, None))
-                self.ask(answer, answer)
-                self.assertEqual([10], self.pauses)
+    def test_refusals(self) -> None:
+        answers = (refused(), refused(429, body=""), refused(pause=None), refused(pause=45), *[None] * 9)
+        self.assertEqual("done", self.ask(*answers))
+        self.assertEqual([10, 10, 10, 45], self.pauses[:4])
 
-    def test_other_failure_among_refusals(self) -> None:
-        self.ask(refused(), failed(), refused(), failed(None))
-        self.assertEqual([10, 10, 20], self.pauses)
-        self.assertEqual("done", self.ask(failed(), refused(), refused(), refused(), None))
-        self.assertEqual([10, 10, 20, 30], self.pauses)
+    def test_too_long_requested_pause(self) -> None:
+        for first in (refused(429, pause=LONGEST_PAUSE_SECONDS + 1), failed(503)):
+            with self.subTest(first=first):
+                first.requested_pause = LONGEST_PAUSE_SECONDS + 1
+                self.assertIn("(0 of 9 parts arrived, 1 requests)", self.ask(first))
+                self.assertEqual([], self.pauses)
+
+    def test_each_part_fails_otherwise_at_most_twice(self) -> None:
+        for bad in (failed(), failed(None), failed(504), answer_with_remark(), "no JSON", [], answer(())):
+            with self.subTest(bad=bad):
+                # One failure for each of two parts is repeated, the second of one part is not.
+                result = self.ask(None, bad, bad, *[None] * 6, bad)
+                self.assertIn("(7 of 9 parts arrived, 10 requests)", result)
+                self.assertEqual([2, 10, 10], self.pauses[:3])
+        self.assertIn("The query failed: runtime error", self.ask(None, *[answer_with_remark()] * 9))
 
     def test_client_errors_are_not_repeated(self) -> None:
-        self.ask(failed(400))
-        self.assertEqual([], self.pauses)
+        self.assertIn("(1 of 9 parts arrived, 2 requests)", self.ask(None, failed(400)))
+        self.assertEqual([2], self.pauses)
 
-    def test_patiently_for_an_hour(self) -> None:
+    def test_time_limit(self) -> None:
+        result = self.ask(*[refused()] * 19)
+        self.assertIn("not finished within 180 s, last problem: refused (0 of 9 parts arrived, 19 requests)", result)
+        self.assertEqual([10] * 18, self.pauses)
+
+    def test_time_limit_counts_the_requests(self) -> None:
+        self.assertIn("not finished within 180 s (4 of 9 parts arrived", self.ask(*[None] * 4, lasting=50))
+
+    def test_patiently_for_an_hour_and_slower_after_many_refusals(self) -> None:
         others = OthersDone()
-        self.assertIn("(attempt 13)", self.ask(*[refused()] * 13, others_done=others))
-        self.assertEqual([10] * 12, self.pauses)
-        self.assertEqual([290] * 12, others.waits)
+        # 60 pauses of 10 s, then 50 of 60 s.
+        result = self.ask(*[refused()] * 111, others_done=others)
+        self.assertIn("not finished within 3600 s", result)
+        self.assertEqual([10] * 110, self.pauses)
+        self.assertEqual([50] * 50, others.waits)
 
-    def test_patient_wait_ends_when_the_others_are_done(self) -> None:
-        for answer in (None, refused(), failed()):
-            with self.subTest(answer=answer):
-                others = OthersDone(set_at=2)
-                result = self.ask(refused(), refused(pause=40), answer, others_done=others)
-                self.assertEqual(answer is None, result == "done")
+    def test_patient_reading_goes_on_while_the_parts_arrive(self) -> None:
+        others = OthersDone(set_at=1)
+        answers = [refused()] * 61 + [None] * 9
+        self.assertEqual("done", self.ask(*answers, others_done=others))
+        self.assertEqual([50], others.waits)
+
+    def test_first_failure_after_the_others_are_done_ends_the_reading(self) -> None:
+        for last in (refused(), failed(), answer_with_remark()):
+            with self.subTest(last=last):
+                others = OthersDone(set_at=1)
+                result = self.ask(*[refused()] * 60, refused(pause=40), None, last, others_done=others)
+                self.assertIn("(1 of 9 parts arrived, 63 requests)", result)
                 # The pause that the server asks for is kept all the same.
-                self.assertEqual([10, 40], self.pauses)
-                self.assertEqual([290, 260], others.waits)
+                self.assertEqual([40, 2], self.pauses[-2:])
+                self.assertEqual([20], others.waits)
 
     def test_event_that_is_set_already(self) -> None:
         others = threading.Event()
         others.set()
-        for first in (refused(), failed()):
-            with self.subTest(first=first):
-                self.ask(first, refused(), others_done=others)
-                self.assertEqual([10], self.pauses)
+        self.assertIn("(1 of 9 parts arrived, 2 requests)", self.ask(None, refused(), others_done=others))
+
+
+def answer_with_remark() -> dict[str, Any]:
+    return answer((node(),)) | {"remark": "runtime error: Query timed out"}
 
 
 if __name__ == "__main__":
