@@ -1,8 +1,12 @@
 import gzip
 import json
 import io
+import os
 import re
+import shutil
+import subprocess
 import tempfile
+import textwrap
 import threading
 import unittest
 from collections import Counter
@@ -15,7 +19,7 @@ from ev_price_data import history, run
 from ev_price_data.checks import Report
 from ev_price_data.dataset import Licence
 from ev_price_data.model import ChargingPoint
-from ev_price_data.download import DownloadError
+from ev_price_data.download import LONGEST_PAUSE_SECONDS, DownloadError
 from ev_price_data.run import (
     RATES_FILE,
     SFOE_LICENCE,
@@ -31,6 +35,18 @@ from .examples import NOW, UNITS_PER_EURO, point, tariff
 DAY = timedelta(days=1)
 URL = "https://pages.invalid/data"
 ECB_XML = b"<Envelope><Cube><Cube time='%s'><Cube currency='CHF' rate='0.93'/></Cube></Cube></Envelope>"
+
+
+def _bash() -> str | None:
+    """The shell for the script of the workflow, None if there is none."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    # The one of Git, as the one of Windows needs a Linux installation.
+    git = shutil.which("git")
+    # Git is in `cmd`, `bin` or `mingw64/bin` below its folder.
+    folders = Path(git).parents[1:3] if git else ()
+    found = (folder / "bin" / "bash.exe" for folder in folders)
+    return next((str(bash) for bash in found if bash.is_file()), None)
 
 
 def _adapter(name: str, points: list[ChargingPoint], *, data_time: datetime = NOW, is_register: bool = False):
@@ -892,16 +908,37 @@ class KeepTest(_BuildTest):
                 # The sites of "direct" are also sites of "export".
                 self.assertEqual(12, self.index(output)["sites"])
 
-    def test_the_workflow_reads_each_source_in_one_build_and_a_failed_italy_again(self):
+    @unittest.skipIf(_bash() is None, "no bash")
+    def test_the_workflow_reads_each_source_in_one_build_and_a_failed_one_of_openstreetmap_again(self):
         workflow = (Path(__file__).parent.parent / ".github" / "workflows" / "daily.yml").read_text("utf-8")
-        first, again, second = (set(names.split(",")) for names in re.findall(r"--keep ([\w,]+)", workflow))
-        every = {a.name for a in (*run.MAIN_ADAPTERS, run.SFOE_ADAPTER)}
-        self.assertEqual({"ocpdb"}, first)
-        self.assertEqual(every - first, second)
-        self.assertEqual(second - {"osm"}, again)
         self.assertIn("FAILED: ${{ steps.first_build.outputs.failed_sources }}", workflow)
-        self.assertRegex(workflow, r'case " \$FAILED " in\s+\*" osm "\*\) args\+=\(--keep \S+ --patient osm\) ;;')
-        self.assertEqual(1, workflow.count("--patient "))
+        every = {a.name for a in (*run.MAIN_ADAPTERS, run.SFOE_ADAPTER)}
+        [first] = re.findall(r"--keep (\w[\w,]*)", workflow.split("- name: Build and validate dataset with Germany")[0])
+        self.assertEqual("ocpdb", first)
+        step = workflow.split("- name: Build and validate dataset with Germany")[1]
+        script = textwrap.dedent(step.split("        run: |\n")[1].split("\n\n")[0])
+        command = 'python -B -m ev_price_data.run "${args[@]}"'
+        self.assertIn(command, script)
+        script = script.replace(command, """printf '%s\\n' "${args[@]}\"""")
+        for failed, again in (
+            ("", set()),
+            ("ndw sfoe", set()),
+            ("osm", {"osm"}),
+            ("ndw osm_cz", {"osm_cz"}),
+            ("osm osm_cz", {"osm", "osm_cz"}),
+            ("osm_cz ndw osm", {"osm", "osm_cz"}),
+        ):
+            with self.subTest(failed=failed):
+                environment = os.environ | {"FAILED": failed, "ACCEPT_DROP": ""}
+                result = subprocess.run(
+                    [_bash(), "-e", "-c", script], env=environment, capture_output=True, text=True, check=True
+                )
+                arguments = result.stdout.split()
+                options = {o: set(v.split(",")) for o, v in zip(arguments, arguments[1:]) if o.startswith("--")}
+                kept, patient = options["--keep"], options.get("--patient", set())
+                self.assertEqual(again, patient)
+                # Each source is read in exactly one of the builds, those asked again also in the second.
+                self.assertEqual(every - {first} - again, kept)
 
     def test_the_workflow_builds_a_second_time_only_if_something_was_kept(self):
         workflow = (Path(__file__).parent.parent / ".github" / "workflows" / "daily.yml").read_text("utf-8")
@@ -1353,15 +1390,24 @@ class PatientTest(unittest.TestCase):
         self.assertEqual([(False, True)], self.calls)
 
     def test_a_failing_other_source_counts_as_read(self):
-        summary = self.run_with(
-            _failing_adapter("direct"), self.patient_adapter(lambda done: done.wait(10)), patient=("export",)
-        )
+        started = threading.Event()
+        failing = _failing_adapter("direct")
+
+        def late(directory: Path, problems: Counter[str], now: datetime):
+            self.assertTrue(started.wait(10))
+            return failing.fetch(directory, problems, now)
+
+        def during(others_done: threading.Event) -> bool:
+            started.set()
+            return others_done.wait(10)
+
+        summary = self.run_with(replace(failing, fetch=late), self.patient_adapter(during), patient=("export",))
         self.assertEqual([True], self.calls)
         self.assertEqual("source failed", summary.source_reasons["direct"])
 
-    def test_event_is_set_at_once_without_other_sources(self):
-        self.run_with(self.patient_adapter(lambda done: done.wait(10)), patient=("export",))
-        self.assertEqual([True], self.calls)
+    def test_without_other_sources_it_is_read_the_quick_way(self):
+        self.run_with(self.patient_adapter(threading.Event.is_set), patient=("export",))
+        self.assertEqual(["plain"], self.calls)
 
     def test_only_a_named_source_is_patient(self):
         self.run_with(self.patient_adapter(threading.Event.is_set))
@@ -1376,18 +1422,201 @@ class PatientTest(unittest.TestCase):
         )
         self.assertEqual([], self.calls)
 
-    def test_italy_passes_the_event_to_its_download(self):
-        [adapter] = [a for a in run.MAIN_ADAPTERS if a.name == "osm"]
-        event = threading.Event()
-        with (
-            patch.object(run.italy, "download_files") as download_files,
-            patch.object(run.italy, "read_points", return_value=[]),
-            patch.object(run.italy, "data_time", return_value=NOW),
+    def test_openstreetmap_sources_pass_the_event_to_their_download(self):
+        for name, module in (("osm", run.italy), ("osm_cz", run.czechia)):
+            [adapter] = [a for a in run.MAIN_ADAPTERS if a.name == name]
+            event = threading.Event()
+            with (
+                self.subTest(name),
+                patch.object(module, "download_files") as download_files,
+                patch.object(module, "read_points", return_value=[]),
+                patch.object(module, "data_time", return_value=NOW),
+            ):
+                assert adapter.fetch_patiently is not None
+                adapter.fetch_patiently(self.root, Counter(), NOW, event)
+                adapter.fetch(self.root, Counter(), NOW)
+                self.assertEqual(
+                    [(self.root, event), (self.root, None)], [c.args for c in download_files.call_args_list]
+                )
+
+
+class OpenStreetMapTest(unittest.TestCase):
+    """Italy and Czechia ask the same server, so they are read one after the other."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.descriptions: dict[str, SourceDescription] = {}
+        self.events: list[str] = []
+        self.pauses: list[float] = []
+        self.ways: dict[str, str] = {}
+        self.czech_started = threading.Event()
+
+    def adapter(self, name: str, *, fails: Exception | None = None, patiently=None) -> SourceAdapter:
+        """The real adapter of the source, with a way of reading that records when it starts and ends."""
+        [adapter] = [a for a in run.MAIN_ADAPTERS if a.name == name]
+        country, latitude = ("IT", 45.0) if name == "osm" else ("CZ", 50.0)
+
+        def fetch(directory: Path, problems: Counter[str], now: datetime, others_done=None):
+            self.events.append(f"{name} started")
+            self.ways[name] = "quick" if others_done is None else "patient"
+            if name == "osm_cz":
+                self.czech_started.set()
+            elif "osm_cz" in self.names:
+                # Time enough for Czechia to start, if it did not wait.
+                self.czech_started.wait(0.2)
+            if others_done is not None and patiently is not None:
+                patiently(others_done)
+            self.events.append(f"{name} ended")
+            if fails is not None:
+                raise fails
+            return [point(source=name, country=country, latitude=latitude)], now
+
+        return replace(adapter, fetch=fetch, fetch_patiently=fetch)
+
+    def run_with(self, name: str, *adapters: SourceAdapter, **kwargs):
+        self.names = {a.name for a in adapters}
+        self.events.clear()
+        self.pauses.clear()
+        self.ways.clear()
+        self.czech_started.clear()
+        with self.assertLogs("ev_price_data", "INFO") as logs:
+            summary = run_pipeline(
+                self.root / name,
+                self.root / f"{name}-work",
+                now=NOW,
+                units_per_euro=UNITS_PER_EURO,
+                # A dataset without any price would not pass its checks.
+                main_adapters=(*adapters, _adapter("direct", _points("direct"))),
+                descriptions={
+                    **SOURCE_DESCRIPTIONS,
+                    "direct": SourceDescription("D", "D", Licence("CC0-1.0")),
+                    **self.descriptions,
+                },
+                sfoe_adapter=None,
+                sleep=self.sleep,
+                **kwargs,
+            )
+        return summary, logs.output
+
+    def sleep(self, seconds: float) -> None:
+        self.pauses.append(seconds)
+        self.events.append("pause")
+
+    def test_czechia_is_read_after_italy(self):
+        for fails in (None, RuntimeError("boom")):
+            with self.subTest(italy_fails=fails):
+                _, logs = self.run_with(
+                    f"order-{fails}", self.adapter("osm", fails=fails), self.adapter("osm_cz")
+                )
+                self.assertEqual(["osm started", "osm ended", "osm_cz started", "osm_cz ended"], self.events)
+                self.assertTrue(any("waiting until osm has been read" in line for line in logs))
+
+    def test_czechia_is_read_at_once_without_italy(self):
+        for name, adapters, keep in (
+            ("kept", (self.adapter("osm"), self.adapter("osm_cz")), ("osm",)),
+            ("not-selected", (self.adapter("osm_cz"),), ()),
         ):
-            assert adapter.fetch_patiently is not None
-            adapter.fetch_patiently(self.root, Counter(), NOW, event)
-            adapter.fetch(self.root, Counter(), NOW)
-        self.assertEqual([(self.root, event), (self.root, None)], [c.args for c in download_files.call_args_list])
+            with self.subTest(name):
+                _, logs = self.run_with(name, *adapters, keep=keep)
+                self.assertEqual(["osm_cz started", "osm_cz ended"], self.events)
+                self.assertFalse(any("waiting until" in line for line in logs))
+
+    def test_a_pause_after_a_failed_download_of_italy(self):
+        for number, (requested, pause) in enumerate(((None, 10), (3, 10), (45, 45), (LONGEST_PAUSE_SECONDS, 300))):
+            with self.subTest(requested=requested):
+                error = DownloadError("refused", 429, requested_pause=requested)
+                self.run_with(f"pause-{number}", self.adapter("osm", fails=error), self.adapter("osm_cz"))
+                self.assertEqual([pause], self.pauses)
+                self.assertEqual(
+                    ["osm started", "osm ended", "pause", "osm_cz started", "osm_cz ended"], self.events
+                )
+
+    def test_czechia_is_not_asked_after_a_too_long_requested_pause(self):
+        error = DownloadError("blocked", 429, requested_pause=LONGEST_PAUSE_SECONDS + 1)
+        summary, logs = self.run_with("blocked", self.adapter("osm", fails=error), self.adapter("osm_cz"))
+        self.assertEqual(["osm started", "osm ended"], self.events)
+        self.assertEqual([], self.pauses)
+        self.assertEqual("source failed", summary.source_reasons["osm_cz"])
+        self.assertTrue(any("not asked, it asked for a pause of 301 s" in line for line in logs))
+
+    def test_no_pause_after_another_result_of_italy(self):
+        for number, fails in enumerate((None, ValueError("unreadable"))):
+            with self.subTest(fails=fails):
+                self.run_with(f"no-pause-{number}", self.adapter("osm", fails=fails), self.adapter("osm_cz"))
+                self.assertEqual([], self.pauses)
+
+    def test_patience_for_italy_does_not_wait_for_czechia(self):
+        asked = threading.Event()
+        done: list[bool] = []
+
+        def italy(others_done: threading.Event) -> None:
+            asked.set()
+            done.append(others_done.wait(10))
+
+        other = _adapter("other", _points("other"))
+
+        def late(directory: Path, problems: Counter[str], now: datetime):
+            self.assertTrue(asked.wait(10))
+            return other.fetch(directory, problems, now)
+
+        self.descriptions = {"other": SourceDescription("O", "O", Licence("CC0-1.0"))}
+        self.run_with(
+            "patient",
+            replace(other, fetch=late),
+            self.adapter("osm", patiently=italy),
+            self.adapter("osm_cz"),
+            patient=("osm", "osm_cz"),
+        )
+        self.assertEqual([True], done)
+
+    def test_czechia_is_read_the_quick_way_once_all_others_are_read(self):
+        # Italy ends last, so nothing else is left to be read when Czechia starts.
+        for number in range(20):
+            italy, czechia = self.adapter("osm"), self.adapter("osm_cz")
+            self.run_with(f"late-{number}", italy, czechia, patient=("osm_cz",), keep=("direct",))
+            self.assertEqual("quick", self.ways["osm_cz"])
+
+    def test_czechia_is_patient_while_others_are_read(self):
+        asked = threading.Event()
+        done: list[bool] = []
+
+        def czechia(others_done: threading.Event) -> None:
+            done.append(others_done.is_set())
+            asked.set()
+            done.append(others_done.wait(10))
+
+        other = _adapter("other", _points("other"))
+
+        def late(directory: Path, problems: Counter[str], now: datetime):
+            self.assertTrue(asked.wait(10))
+            return other.fetch(directory, problems, now)
+
+        self.descriptions = {"other": SourceDescription("O", "O", Licence("CC0-1.0"))}
+        self.run_with(
+            "waiting",
+            replace(other, fetch=late),
+            self.adapter("osm"),
+            self.adapter("osm_cz", patiently=czechia),
+            patient=("osm_cz",),
+        )
+        self.assertEqual([False, True], done)
+
+    def test_the_failure_of_one_keeps_only_its_last_result(self):
+        self.run_with("published", self.adapter("osm"), self.adapter("osm_cz"))
+        for failing, other in (("osm_cz", "osm"), ("osm", "osm_cz")):
+            with self.subTest(failing=failing):
+                summary, _ = self.run_with(
+                    f"{failing}-fails",
+                    self.adapter("osm", fails=RuntimeError("boom") if failing == "osm" else None),
+                    self.adapter("osm_cz", fails=RuntimeError("boom") if failing == "osm_cz" else None),
+                    previous_dir=self.root / "published",
+                )
+                self.assertEqual({failing: "source failed", other: "new result", "direct": "new result"}, summary.source_reasons)
+                self.assertEqual([], summary.report.errors)
+                index = json.loads((self.root / f"{failing}-fails" / "index.json").read_bytes())
+                self.assertEqual({"direct", "osm", "osm_cz"}, set(index["sources"]))
 
 
 class MainTest(unittest.TestCase):

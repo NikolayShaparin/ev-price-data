@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       accept_drop:
-        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, ocpdb, charging_export_de, charging_export, osm, bnetza, sfoe"
+        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, ocpdb, charging_export_de, charging_export, osm, osm_cz, bnetza, sfoe"
         required: false
         default: ""
         type: string
@@ -43,9 +43,10 @@ jobs:
         run: python -B -m unittest
 
       # OCPDB, the main source for Germany, can take hours, so everything else is published first, with its
-      # data of the last run. The second build then reads it and keeps everything else, except Italy if the
-      # first one could not read it: that is asked again, patiently while OCPDB is read. The first one
-      # reads OCPDB as well if its history is unusable, and then there is no second one.
+      # data of the last run. The second build then reads it and keeps everything else, except the sources
+      # of OpenStreetMap (Italy, Czechia) that the first one could not read: those are asked again, patiently
+      # while OCPDB is read. The first one reads OCPDB as well if its history is unusable, and then there is
+      # no second one.
       - name: Build and validate the first publication
         id: first_build
         env:
@@ -83,11 +84,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
         run: |
-          args=(--output public --previous-dir public-first --progress-check)
-          case " $FAILED " in
-            *" osm "*) args+=(--keep qualicharge,ndw,charging_export_de,charging_export,bnetza,sfoe --patient osm) ;;
-            *) args+=(--keep qualicharge,ndw,charging_export_de,charging_export,osm,bnetza,sfoe) ;;
-          esac
+          keep=qualicharge,ndw,charging_export_de,charging_export,bnetza,sfoe
+          patient=
+          for source in osm osm_cz; do
+            case " $FAILED " in
+              *" $source "*) patient="${patient:+$patient,}$source" ;;
+              *) keep="$keep,$source" ;;
+            esac
+          done
+          args=(--output public --previous-dir public-first --progress-check --keep "$keep")
+          if [ -n "$patient" ]; then
+            args+=(--patient "$patient")
+          fi
           if [ -n "$ACCEPT_DROP" ]; then
             args+=(--accept-drop "$ACCEPT_DROP")
           fi

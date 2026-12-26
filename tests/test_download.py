@@ -17,7 +17,7 @@ from ev_price_data.download import (
     DownloadError,
     download,
 )
-from ev_price_data.sources import italy
+from ev_price_data.sources import czechia, italy
 
 type Answer = tuple[int, dict[str, str], bytes]
 COMPLETE: Answer = (200, {}, b"content")
@@ -141,7 +141,7 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual([5], self.pauses)
 
     def test_timeout_outlasts_the_time_limit_of_the_overpass_queries(self):
-        for query in italy.QUERIES:
+        for query in (*italy.QUERIES, *czechia.QUERIES):
             [limit] = re.findall(r"\[timeout:(\d+)\]", query)
             self.assertGreater(TIMEOUT_SECONDS, int(limit))
 

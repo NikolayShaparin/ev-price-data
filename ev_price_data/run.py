@@ -21,6 +21,10 @@ or read as a whole.
 
 A source can have a patient way of reading, which waits longer for a busy server, but not once all
 other sources of its dataset are read.
+
+A source that asks the same server as an earlier one is read after that one, never at the same time,
+and after a pause if reading that one failed in a download. The earlier one's patience does not depend
+on it. A source that starts when all others are read is not read patiently.
 """
 
 import argparse
@@ -53,7 +57,18 @@ from .history import Counts, History, HistoryError, Reason, Result
 from .model import ChargingPoint
 from .prices import MAX_EUR_PER_FEE, MAX_EUR_PER_KWH, MIN_EUR_PER_KWH, price_of
 from .sites import build_sites
-from .sources import belgium, bnetza, france, germany, germany_export, italy, netherlands, switzerland
+from .sources import (
+    belgium,
+    bnetza,
+    czechia,
+    france,
+    germany,
+    germany_export,
+    italy,
+    netherlands,
+    openstreetmap,
+    switzerland,
+)
 from .tesla import without_tesla
 
 CC_BY_4 = Licence("CC-BY-4.0", "https://creativecommons.org/licenses/by/4.0/")
@@ -240,6 +255,12 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         licence=ODBL,
         changes=_OSM_CHANGES,
     ),
+    "osm_cz": SourceDescription(
+        name="OpenStreetMap (Czechia)",
+        credit="OpenStreetMap contributors",
+        licence=ODBL,
+        changes=_OSM_CHANGES,
+    ),
     "sfoe": SourceDescription(
         name="SFOE ich tanke strom (Switzerland, Liechtenstein)",
         credit="Swiss Federal Office of Energy (SFOE), ich tanke strom",
@@ -277,6 +298,8 @@ class SourceAdapter:
     """Like `fetch`, but waits longer for a busy server, until the event is set."""
     parts: tuple[str, ...] = ()
     """Sub-sources with a last good result of their own each, the preferred one first. No others are published."""
+    after: str | None = None
+    """A source that comes before this one and asks the same server. If it is read, this one is read after it."""
 
     def units(self) -> tuple["SourceAdapter", ...]:
         """What has a history of its own: each part, under the name `source/part`, or else the source."""
@@ -334,6 +357,13 @@ def _fetch_italy(
     return list(italy.read_points(data_files, problems)), italy.data_time(data_files)
 
 
+def _fetch_czechia(
+    directory: Path, problems: Counter[str], _now: datetime, others_done: threading.Event | None = None
+) -> tuple[list[ChargingPoint], datetime]:
+    data_files = czechia.download_files(directory, others_done)
+    return list(czechia.read_points(data_files, problems)), czechia.data_time(data_files)
+
+
 def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
     location_pages, tariff_pages = switzerland.download_files(directory)
     return list(switzerland.read_points(location_pages, tariff_pages, problems)), now
@@ -359,6 +389,7 @@ MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     ),
     SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
     SourceAdapter("osm", _fetch_italy, is_register=True, fetch_patiently=_fetch_italy),
+    SourceAdapter("osm_cz", _fetch_czechia, is_register=True, fetch_patiently=_fetch_czechia, after="osm"),
     # Shows every German location that no other source has, so also the chargers without any price.
     SourceAdapter("bnetza", _fetch_bnetza, is_register=True, covered_by_unpriced=True),
 )
@@ -402,6 +433,8 @@ class _Fetched:
     """By source, or by `source/part` if the source has parts."""
     failures: dict[str, str] = field(default_factory=dict)
     """In the same way, why there is no result."""
+    download_error: DownloadError | None = None
+    """Set if reading failed because of a download."""
 
 
 @dataclass(frozen=True)
@@ -429,6 +462,7 @@ def run_pipeline(
     accept_drop: Collection[str] = (),
     keep: Collection[str] = (),
     patient: Collection[str] = (),
+    sleep: Callable[[float], None] = time.sleep,
 ) -> RunSummary:
     """Runs the complete daily build into `output` (which must be empty or not exist yet).
 
@@ -495,6 +529,7 @@ def run_pipeline(
         patient=patient,
         source_reasons=source_reasons,
         warnings=warnings,
+        sleep=sleep,
     )
     if rates_file is not None:
         (output / RATES_FILE).parent.mkdir(parents=True, exist_ok=True)
@@ -729,20 +764,32 @@ def _fetch_source(
     now: datetime,
     units_per_euro: Mapping[str, Decimal],
     others_done: threading.Event | None,
+    before: "Future[_Fetched] | None" = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> _Fetched:
     """Reads, filters and counts one source. Runs in a thread of its own.
 
-    With `others_done`, it is read patiently.
+    With `others_done`, it is read patiently, unless that is set already when reading starts. With
+    `before`, reading starts once that has ended.
     """
     threading.current_thread().name = adapter.name
     log = _source_log(adapter.name)
-    log.info("reading started", extra={"state": "running"})
+    failed_before: DownloadError | None = None
+    if before is not None:
+        log.info("waiting until %s has been read", adapter.after)
+        failed_before = before.result().download_error
     started = time.monotonic()
     fetched = _Fetched()
     data_time = now
     read: dict[str, Iterable[ChargingPoint] | Exception]
     try:
-        if others_done is None:
+        if failed_before is not None:
+            pause = openstreetmap.pause_after(failed_before)
+            log.info("waiting %.0f s, as %s failed to download", pause, adapter.after)
+            sleep(pause)
+        log.info("reading started", extra={"state": "running"})
+        started = time.monotonic()
+        if others_done is None or others_done.is_set():
             raw, data_time = adapter.fetch(directory, fetched.problems, now)
         else:
             assert adapter.fetch_patiently is not None
@@ -750,6 +797,8 @@ def _fetch_source(
         read = {f"{adapter.name}/{part}": raw[part] for part in adapter.parts} if adapter.parts else {adapter.name: raw}
     except Exception as error:  # One source failing must never affect another source.
         read = {unit.name: error for unit in adapter.units()}
+        if isinstance(error, DownloadError):
+            fetched.download_error = error
     for name, points in read.items():
         try:
             if isinstance(points, Exception):
@@ -825,6 +874,7 @@ def _build_dataset(
     patient: Collection[str],
     source_reasons: dict[str, str],
     warnings: list[str],
+    sleep: Callable[[float], None] = time.sleep,
 ) -> _Built:
     """Writes one dataset with its histories.
 
@@ -854,16 +904,37 @@ def _build_dataset(
         for adapter in adapters
         if adapter.name in patient and adapter.name not in keep and adapter.fetch_patiently is not None
     }
-    futures = [
-        None
-        if adapter.name in keep
-        else _in_background(
-            _fetch_source, adapter, directory, now, limits.units_per_euro, others_done.get(adapter.name)
-        )
-        for adapter, directory in zip(adapters, directories)
-    ]
+    # A source that waits for another one cannot be read before that one has ended.
+    others = {
+        name: [a.name for a in adapters if a.name not in (name, *keep) and a.after != name] for name in others_done
+    }
     for name, event in others_done.items():
-        _set_when_done(event, [f for a, f in zip(adapters, futures) if f is not None and a.name != name])
+        if not others[name]:
+            event.set()
+    reading: dict[str, Future[_Fetched]] = {}
+    turns: list[tuple[Future[_Fetched], Future[_Fetched]]] = []
+    for adapter, directory in zip(adapters, directories):
+        if adapter.name not in keep:
+            before: Future[_Fetched] | None = None
+            if adapter.after in reading:
+                before = Future()
+                turns.append((reading[adapter.after], before))
+            reading[adapter.name] = _in_background(
+                _fetch_source,
+                adapter,
+                directory,
+                now,
+                limits.units_per_euro,
+                others_done.get(adapter.name),
+                before,
+                sleep,
+            )
+    for name, event in others_done.items():
+        _set_when_done(event, [reading[other] for other in others[name]])
+    # Registered last, so that a source has its turn only once the events show what has ended before it.
+    for earlier, turn in turns:
+        earlier.add_done_callback(lambda done, turn=turn: turn.set_result(done.result()))
+    futures = [reading.get(adapter.name) for adapter in adapters]
     for adapter, future in zip(adapters, futures):
         kept = future is None
         fetched = _Fetched() if future is None else future.result()

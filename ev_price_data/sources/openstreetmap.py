@@ -87,6 +87,18 @@ _USUAL_POWERS = frozenset({11, 22, 43, 44, 50})
 _POWER = re.compile(r"(\d+(?:[.,]\d+)?)\s*(kw|kva|w)?", re.IGNORECASE)
 
 
+def pause_after(error: DownloadError) -> float:
+    """How long to leave the server alone before another source asks it, after one has failed with `error`.
+
+    Raises DownloadError if the server asked for a longer pause than reading waits for.
+    """
+    requested = error.requested_pause or 0
+    if requested > LONGEST_PAUSE_SECONDS:
+        message = f"{SERVER_URL}: not asked, it asked for a pause of {requested:.0f} s"
+        raise DownloadError(message, error.status, requested_pause=requested)
+    return max(_PAUSE, requested)
+
+
 @dataclass(frozen=True)
 class _Element:
     country: str
@@ -128,7 +140,7 @@ class CountrySource:
         A part is checked when it arrives, and one that has arrived is not asked again. A part that is
         refused or fails is asked again later, until the time limit. With `others_done`, the server is
         asked patiently, but once that is set, only as long as the parts arrive. Raises DownloadError
-        unless all parts arrive.
+        unless all parts arrive, with the pause that the server asked for in its last answer, if that failed.
         """
         queries = self.queries
         log = logging.getLogger(f"ev_price_data.{self.source}")
@@ -142,11 +154,12 @@ class CountrySource:
         requests = refusals = 0
         problem: BaseException | None = None
         status: int | None = None
+        asked: float | None = None
 
         def given_up(reason: object) -> DownloadError:
             arrived = len(queries) - len(waiting)
             message = f"{SERVER_URL}: {reason} ({arrived} of {len(queries)} parts arrived, {requests} requests)"
-            return DownloadError(message, status)
+            return DownloadError(message, status, requested_pause=asked)
 
         while True:
             part = waiting.popleft()
@@ -161,10 +174,11 @@ class CountrySource:
                 failed = True
                 waiting.append(part)
                 requested, refused = 0.0, False
-                problem, status = error, None
+                problem, status, asked = error, None, None
                 if isinstance(error, DownloadError):
                     problem, status = error.__cause__ or error, error.status
-                    requested = error.requested_pause or 0
+                    asked = error.requested_pause
+                    requested = asked or 0
                     refused = status == 429 or (status == 504 and "too busy" in error.body.lower())
                 if refused:
                     refusals += 1
@@ -186,6 +200,7 @@ class CountrySource:
                 )  # fmt: skip
                 if not waiting:
                     return targets
+                asked = None
                 least = pause = _NEXT_PART_PAUSE
 
             if clock() + pause > end:

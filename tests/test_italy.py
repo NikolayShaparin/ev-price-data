@@ -374,6 +374,16 @@ class DownloadTest(unittest.TestCase):
         )
         self.assertEqual(1, call.kwargs["attempts"])
 
+    def test_the_error_states_the_requested_pause_of_the_last_answer(self) -> None:
+        for answers, expected in (((failed(400),), None), ((refused(429, pause=400),), 400)):
+            with (
+                self.subTest(expected=expected),
+                mock.patch.object(openstreetmap, "download", side_effect=answers),
+                self.assertRaises(DownloadError) as raised,
+            ):
+                italy.download_files(Path("raw"))
+            self.assertEqual(expected, raised.exception.requested_pause)
+
     def test_only_the_missing_part_is_asked_again(self) -> None:
         with self.assertLogs("ev_price_data.osm", "INFO") as logs:
             self.assertEqual("done", self.ask(None, refused(), *[None] * 8))
