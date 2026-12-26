@@ -500,6 +500,8 @@ class GermanyTest(unittest.TestCase):
             (0.4, "E-Werk Mittelbaden", 22, ac, "DE*EWM*E1", "0.4760"),
             (0.55, "E-Werk Mittelbaden", 150, "DC", "DE*EWM*E1", "0.6545"),
             (0.5798, "Fastned", 300, "DC", "DE*FAS*E1", "0.6900"),
+            (0.6018, "IONITY", 350, "DC", "DE*IOY*E1", "0.7200"),
+            (0.6379, "IONITY", 350, "DC", "DE*IOY*E1", "0.7600"),
             (0.4034, "Kaufland", 22, ac, "DE*KDL*E1", "0.4800"),
             (0.4622, "Kaufland", 120, "DC", "DE*KDL*E1", "0.5500"),
             (0.4874, "Mer Germany", 22, ac, "DE*MER*E1", "0.5800"),
@@ -576,7 +578,6 @@ class GermanyTest(unittest.TestCase):
             ("price of a customer", "TotalEnergies", 0.6639, 300, "DE*DES*E1"),
             ("an offer at some sites", "Vattenfall InCharge", 0.3277, 150, "DE*VAT*E1"),
             ("minimum is not in the source", "ORLEN Deutschland", 0.5798, 150, "DE*ODE*E1"),
-            ("fee is not in the source", "IONITY", 0.6018, 350, "DE*IOY*E1"),
         ):
             with self.subTest(reason, operator=operator):
                 self.assertIsNone(self.priced(net, operator, kw=kw, evse_id=evse_id))
