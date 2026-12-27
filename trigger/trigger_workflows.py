@@ -33,7 +33,7 @@ MAX_WAIT = 900
 
 # (hour, minute) of each day
 SLOTS = {
-    "status-fr": tuple((hour, minute) for hour in range(24) for minute in (7, 37)),
+    "status-fr": tuple((hour, minute) for hour in range(24) for minute in range(7, 60, 10)),
     "daily": ((3, 17), (9, 17), (15, 17)),
     "amenities": ((1, 47),),
 }

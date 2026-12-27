@@ -4,7 +4,7 @@ GitHub drops many scheduled workflow runs. `trigger_workflows.py` starts them on
 
 | Workflow | When | Not started if |
 |---|---|---|
-| `status-fr.yml` | Minute 7 and 37 of every hour | A run is active |
+| `status-fr.yml` | Every 10 minutes, at minute 7, 17, 27, 37, 47 and 57 | A run is active |
 | `daily.yml` | 03:17, checked again at 09:17 and 15:17 | A run is active, or today's data is published |
 | `amenities.yml` | Checked daily at 01:47, started about once a week | A run is active, or the newest successful run is at most 6.5 days old |
 
@@ -97,7 +97,7 @@ Settings of the NAS that matter:
 - **Power schedule** (Control Panel → Hardware & Power): the NAS must be on at the times in the table above. A check that is missed is not made up for; the next one does the work.
 - **Time**: the script uses UTC, whatever time zone the NAS has. The clock must be right, so keep the synchronisation with a time server on (Control Panel → Regional Options → Time).
 - **Restart**: the container starts again after a restart of the NAS, but not if you stopped it by hand before.
-- **Hibernation**: the script works twice an hour, which can keep the disks from sleeping.
+- **Hibernation**: the script works every 10 minutes, which can keep the disks from sleeping.
 
 To update the script, or to renew the token, connect with SSH again and go to the folder with `cd /volume1/docker/ev-trigger`. For an update, repeat the download of step 3. For a new token, delete the old file with `rm -f github_token` and repeat the first two lines of step 4. Then, in both cases:
 
@@ -109,13 +109,13 @@ The way with cron below is not meant for the NAS, because it needs Python 3.13 o
 
 ## Update the script
 
-A server that already runs needs the new `trigger_workflows.py` and then a restart:
+A server that already runs needs the new `trigger_workflows.py` and then a restart. On a Synology NAS, follow the end of [Synology NAS](#synology-nas) instead.
 
 ```sh
 docker compose up -d --force-recreate
 ```
 
-With cron, replace the script and add the new line from below.
+With cron, replace the script, and replace its lines in the crontab with [those below](#without-docker-cron).
 
 ## Renew the token
 
@@ -136,7 +136,7 @@ An expired token shows in the logs as `refused with status 401`.
 
 ```cron
 CRON_TZ=UTC
-7,37 * * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once status-fr
+7,17,27,37,47,57 * * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once status-fr
 17 3,9,15 * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once daily
 47 1 * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once amenities
 ```

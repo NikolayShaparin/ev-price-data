@@ -88,15 +88,21 @@ class Quiet(unittest.TestCase):
 
 class SlotTest(unittest.TestCase):
     def test_next_slot(self):
-        self.assertEqual(tw.next_slot("status-fr", at(26, 3, 7)), at(26, 3, 37))
+        self.assertEqual(tw.next_slot("status-fr", at(26, 3, 7)), at(26, 3, 17))
         self.assertEqual(tw.next_slot("status-fr", at(26, 3, 6, 59)), at(26, 3, 7))
         self.assertEqual(tw.next_slot("daily", at(26, 3, 17)), at(26, 9, 17))
         self.assertEqual(tw.next_slot("daily", at(26, 9, 18)), at(26, 15, 17))
         self.assertEqual(tw.next_slot("amenities", at(26, 1, 46)), at(26, 1, 47))
         self.assertEqual(tw.next_slot("amenities", at(26, 1, 47)), at(27, 1, 47))
 
+    def test_status_fr_every_10_minutes(self):
+        slot, found = at(26, 0), []
+        while (slot := tw.next_slot("status-fr", slot)) < at(27, 0):
+            found.append(slot)
+        self.assertEqual(found, [at(26, 0, 7) + timedelta(minutes=10 * step) for step in range(144)])
+
     def test_day_change(self):
-        self.assertEqual(tw.next_slot("status-fr", at(26, 23, 40)), at(27, 0, 7))
+        self.assertEqual(tw.next_slot("status-fr", at(26, 23, 57)), at(27, 0, 7))
         self.assertEqual(tw.next_slot("daily", at(31, 16)), datetime(2027, 1, 1, 3, 17, tzinfo=UTC))
 
 
@@ -207,6 +213,12 @@ class CheckTest(Quiet):
         self.assertEqual(github.methods, ["GET"] * 4)
         self.assertEqual(clock.pauses, list(tw.PAUSES))
 
+    def test_retries_end_before_the_next_slot_of_status_fr(self):
+        start = at(26, 3, 7)
+        trigger, _, clock = make(*[TimeoutError()] * 4, now=start)
+        self.assertEqual(trigger.check("status-fr"), tw.FAILED)
+        self.assertLess(clock.now, tw.next_slot("status-fr", start))
+
     def test_lost_answer_does_not_start_twice(self):
         for lost in (TimeoutError(), (502, {}, b"")):
             trigger, github, _ = make(IDLE, MISSING, lost, runs("queued"))
@@ -276,11 +288,11 @@ class LoopTest(Quiet):
         return times
 
     def test_runs_at_the_slots_over_the_day_change(self):
-        self.assertEqual(self.loop("status-fr", at(26, 23, 30), 3), [at(26, 23, 37), at(27, 0, 7), at(27, 0, 37)])
+        self.assertEqual(self.loop("status-fr", at(26, 23, 40), 3), [at(26, 23, 47), at(26, 23, 57), at(27, 0, 7)])
 
     def test_no_catch_up_after_downtime(self):
         self.assertEqual(self.loop("status-fr", at(26, 1), 3, jump=timedelta(hours=5)),
-                         [at(26, 1, 7), at(26, 6, 37), at(26, 7, 7)])
+                         [at(26, 1, 7), at(26, 6, 17), at(26, 6, 27)])
 
 
 class TokenTest(unittest.TestCase):
