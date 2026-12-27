@@ -235,6 +235,7 @@ def write_tiles(
         "source": "QualiCharge (DGEC)",
         "licence": "LO-2.0",
         "licenceUrl": "https://github.com/etalab/licence-ouverte/blob/master/LO.md",
+        "changes": "Converted to map tiles and reduced to the status of each point.",
         "points": total_points,
         "tiles": tile_paths,
     }
@@ -275,7 +276,7 @@ def _static_positions(path: Path) -> dict[str, StaticPoint]:
 def download_dynamic(destination: Path) -> datetime:
     """Downloads the dynamic status CSV and returns the time of the response (UTC)."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    headers = download(DYNAMIC_URL, destination)
+    headers = download(DYNAMIC_URL, destination, compressed=True)
     return _parse_http_date(headers.get("Date")) or datetime.now(UTC)
 
 

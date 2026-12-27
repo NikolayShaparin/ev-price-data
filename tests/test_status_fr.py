@@ -83,6 +83,8 @@ class StatusFrTest(unittest.TestCase):
             self.assertEqual(index["schema"], 1)
             self.assertEqual(index["delivered"], "2026-12-25T18:30:00Z")
             self.assertEqual(index["points"], 2)
+            self.assertEqual(index["changes"], "Converted to map tiles and reduced to the status of each point.")
+            self.assertEqual(json.loads((out / "index.json").read_text(encoding="utf-8")), index)
             self.assertEqual(len(index["tiles"]), 1)
 
             tile_data = json.loads((out / index["tiles"][0]).read_text(encoding="utf-8"))

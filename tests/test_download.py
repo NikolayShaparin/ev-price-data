@@ -1,3 +1,4 @@
+import gzip
 import re
 import tempfile
 import unittest
@@ -27,6 +28,7 @@ class DownloadTest(unittest.TestCase):
     def setUp(self):
         self.answers: list[Answer] = []
         self.agents: list[str | None] = []
+        self.encodings: list[str | None] = []
         self.pauses: list[float] = []
         self.bodies: list[bytes] = []
         test = self
@@ -34,6 +36,7 @@ class DownloadTest(unittest.TestCase):
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 test.agents.append(self.headers["User-Agent"])
+                test.encodings.append(self.headers["Accept-Encoding"])
                 status, headers, body = test.answers.pop(0)
                 self.send_response(status)
                 for name, value in ({"Content-Length": str(len(body))} | headers).items():
@@ -148,6 +151,52 @@ class DownloadTest(unittest.TestCase):
     def test_incomplete_file_is_loaded_again(self):
         self.download((200, {"Content-Length": "100"}, b"part"), COMPLETE)
         self.assertEqual(b"content", self.target.read_bytes())
+
+    def test_compressed_answer_is_unpacked(self):
+        content = b"content " * 1000
+        packed = gzip.compress(content)
+        with self.assertLogs("ev_price_data.download", "INFO") as logs:
+            self.download((200, {"Content-Encoding": "gzip"}, packed), compressed=True)
+        self.assertEqual(content, self.target.read_bytes())
+        self.assertEqual(["gzip"], self.encodings)
+        self.assertIn(f"0.01 MB ({len(packed) / 1e6:.2f} MB transferred)", logs.output[0])
+        self.assertEqual([self.target], list(self.target.parent.iterdir()))
+
+    def test_uncompressed_answer_is_taken_as_it_is(self):
+        self.download(COMPLETE, compressed=True)
+        self.assertEqual(b"content", self.target.read_bytes())
+
+    def test_compression_is_only_requested_on_demand(self):
+        packed = gzip.compress(b"content")
+        self.download((200, {"Content-Encoding": "gzip"}, packed))
+        self.assertEqual(packed, self.target.read_bytes())
+        self.assertEqual(["identity"], self.encodings)
+
+    def test_broken_compressed_answer_is_loaded_again(self):
+        packed = gzip.compress(b"content")
+        encoding = {"Content-Encoding": "gzip"}
+        for name, headers, body in (
+            ("cut off connection", encoding | {"Content-Length": str(len(packed))}, packed[:-4]),
+            ("cut off stream", encoding, packed[:-4]),
+            ("damaged checksum", encoding, packed[:-8] + bytes(8)),
+            ("damaged data", encoding, packed[:10] + b"\xff" * 8),
+            ("not gzip", encoding, b"content"),
+            ("empty", encoding, b""),
+        ):
+            with self.subTest(name):
+                self.target.unlink(missing_ok=True)
+                self.download((200, headers, body), (200, encoding, packed), compressed=True)
+                self.assertEqual(b"content", self.target.read_bytes())
+                self.assertEqual([], self.answers)
+                self.assertEqual([self.target], list(self.target.parent.iterdir()))
+
+    def test_unpacked_size_is_limited(self):
+        self.target.write_bytes(b"previous")
+        answer = (200, {"Content-Encoding": "gzip"}, gzip.compress(b"x" * 101))
+        with mock.patch("ev_price_data.download.MAX_UNPACKED_BYTES", 100), self.assertRaises(DownloadError):
+            self.download(answer, attempts=1, compressed=True)
+        self.assertEqual(b"previous", self.target.read_bytes())
+        self.assertEqual([self.target], list(self.target.parent.iterdir()))
 
     def test_failure_keeps_the_previous_file(self):
         self.target.write_bytes(b"previous")
