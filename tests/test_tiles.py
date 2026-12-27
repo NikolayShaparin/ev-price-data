@@ -62,7 +62,7 @@ class TileTest(unittest.TestCase):
                 UNITS_PER_EURO,
             )
         blocks = re.findall(r"```json\n(.*?)```", FORMAT.read_text(encoding="utf-8"), re.DOTALL)
-        all_tile, fast_tile, _index = map(json.loads, blocks)
+        all_tile, fast_tile, _index = map(json.loads, blocks[:3])
         self.maxDiff = None
         document = json.loads(to_json(tile_document(sites)))
         self.assertEqual(all_tile, document)

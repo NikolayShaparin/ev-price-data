@@ -8,6 +8,7 @@ The dataset is a set of static JSON files (UTF-8, no byte order mark) below one 
 | `all/10/<x>/<y>.json` | Every site in this map tile, with and without price |
 | `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
 | `sfoe/index.json`, `sfoe/all/…`, `sfoe/fast/…` | Switzerland and Liechtenstein, as a separate dataset of the same format |
+| `amenities.json` | [Places near Tesla Superchargers](#places-near-tesla-superchargers-amenitiesjson), as a separate database with its own format. It can be missing |
 
 The dataset is under ODbL 1.0, but records of sources listed as CC BY 4.0 stay under that licence. The dataset below `sfoe/` is **not** under ODbL: its `index.json` states the terms of the Swiss Federal Office of Energy, which require the source to be given and permission for commercial use. It can be missing, for example while its source fails; clients then show the rest.
 
@@ -36,7 +37,7 @@ y = floor(n * (1 - asinh(tan(lat)) / pi) / 2)
 - **Times of day** are minutes since local midnight at the site, 0 to 1440.
 - **Moments** are UTC, written as `2026-12-25T03:10:00Z`.
 - **Countries** are ISO 3166-1 alpha-2 codes, **currencies** ISO 4217 codes, **time zones** IANA names.
-- The order of `tariffs` and of `classes` has a meaning, which is given below. The order of all other lists has none.
+- The order of `tariffs`, of `classes` and of the `places` in `amenities.json` has a meaning, which is given below. The order of all other lists has none.
 
 ## Tile file
 
@@ -342,7 +343,81 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
 }
 ```
 
+## Places near Tesla Superchargers (`amenities.json`)
+
+One file with places near Tesla Superchargers in Europe, the Canary Islands and Madeira, renewed weekly. All its data is from OpenStreetMap; no data of Tesla is used. It is a separate database under ODbL 1.0, and `index.json` does not list it.
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `schema` | integer | Version of the format of this file, independent of that of the dataset | Never |
+| `created` | string | Moment at which the file was created | Never |
+| `licence` | string | SPDX identifier of the licence | Never |
+| `licenceUrl` | string | Text of that licence | Never |
+| `attribution` | string | Credit that must be shown | Never |
+| `sites` | list of sites | Positions of Superchargers | Never |
+
+### Site
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `lat`, `lon` | number | Position of the Supercharger in degrees, WGS 84, at most 5 decimals | Never |
+| `places` | list of places | Ordered by category, in the order of the table below, then by distance. Empty if nothing is mapped, which does not mean that nothing is there | Never |
+
+### Place
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `category` | string | See the table below | Never |
+| `name` | string | Name of the place | Not mapped |
+| `distance` | integer | Straight line from the position to the centre of the place in whole metres, 0 to 200 | Never |
+| `hours` | string | Opening hours, the full `opening_hours` value of OpenStreetMap | Not mapped |
+| `access` | string | Only `customers`: the place is for customers | Not mapped |
+
+| `category` | Places in OpenStreetMap |
+|---|---|
+| `food` | `amenity=restaurant`, `fast_food` or `cafe` |
+| `supermarket` | `shop=supermarket` |
+| `shop` | Bakery or kiosk: `shop=bakery`, `convenience` or `kiosk` |
+| `toilets` | `amenity=toilets`, or any place with `toilets=yes`. Not if `access`, or `toilets:access` for a place with `toilets=yes`, is `private` or `no` |
+| `fuel` | `amenity=fuel` |
+
+A site has up to 3 places per category, the nearest within 200 m. A place can be in several categories.
+
+### Example
+
+An invented file. The published file can differ in its line breaks and indentation.
+
+```json
+{
+  "schema": 1,
+  "created": "2026-12-27T03:10:00Z",
+  "licence": "ODbL-1.0",
+  "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+  "attribution": "© OpenStreetMap contributors",
+  "sites": [
+    {
+      "lat": 48.1351,
+      "lon": 11.582,
+      "places": [
+        {"category": "food", "name": "Example", "distance": 120, "hours": "Mo-Fr 08:00-18:00"},
+        {"category": "toilets", "distance": 45, "access": "customers"}
+      ]
+    }
+  ]
+}
+```
+
+### Reading
+
+- Ignore unknown fields.
+- Skip a place of an unknown category.
+- If `schema` is not the known one, treat the file as unreadable.
+- The file can be missing.
+- Show the credit of `attribution`.
+
 ## Rules for clients
+
+These rules are for the dataset. Those for `amenities.json` are [above](#reading).
 
 **Reading**
 

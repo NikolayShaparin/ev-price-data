@@ -85,7 +85,7 @@ class WriteDatasetTest(unittest.TestCase):
 
     def test_documented_index(self):
         blocks = re.findall(r"```json\n(.*?)```", FORMAT.read_text(encoding="utf-8"), re.DOTALL)
-        all_tile, _fast_tile, documented = map(json.loads, blocks)
+        all_tile, _fast_tile, documented = map(json.loads, blocks[:3])
         files = self.write(point(PRICE, sub_source="example"), sources={"test/example": INFO})
         index = json.loads(files["index.json"])
         self.assertEqual(index.keys(), documented.keys())
