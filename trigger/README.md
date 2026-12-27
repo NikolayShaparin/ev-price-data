@@ -6,8 +6,11 @@ GitHub drops many scheduled workflow runs. `trigger_workflows.py` starts them on
 |---|---|---|
 | `status-fr.yml` | Minute 7 and 37 of every hour | A run is active |
 | `daily.yml` | 03:17, checked again at 09:17 and 15:17 | A run is active, or today's data is published |
+| `amenities.yml` | Checked daily at 01:47, started about once a week | A run is active, or the newest successful run is at most 6.5 days old |
 
 "Today's data" means that `created` in the published `index.json` is later than 21:17 before the last 03:17. A run of `daily.yml` that ended after its first publication counts as well, so it is not started again that day.
+
+`amenities.yml` is weekly: a failed or missed week is tried again the next day.
 
 The `schedule` entries in the workflows still exist as a backup. They can cause an additional, late run.
 
@@ -47,6 +50,16 @@ You need a server with Docker and the files `trigger_workflows.py` and `compose.
    docker compose logs -f
    ```
 
+## Update the script
+
+A server that already runs needs the new `trigger_workflows.py` and then a restart:
+
+```sh
+docker compose up -d --force-recreate
+```
+
+With cron, replace the script and add the new line from below.
+
 ## Renew the token
 
 Create a new token as above, then in Bash:
@@ -68,6 +81,7 @@ An expired token shows in the logs as `refused with status 401`.
 CRON_TZ=UTC
 7,37 * * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once status-fr
 17 3,9,15 * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once daily
+47 1 * * *   GITHUB_TOKEN_FILE=/path/github_token python3 /path/trigger_workflows.py --once amenities
 ```
 
 This needs Python 3.13 or later. Another repository can be set with `GITHUB_REPOSITORY=owner/name`.

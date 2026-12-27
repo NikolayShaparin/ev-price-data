@@ -35,10 +35,15 @@ MAX_WAIT = 900
 SLOTS = {
     "status-fr": tuple((hour, minute) for hour in range(24) for minute in (7, 37)),
     "daily": ((3, 17), (9, 17), (15, 17)),
+    "amenities": ((1, 47),),
 }
 # Data that was created this long before the first daily slot, or later, counts for that day. It must be
 # less than 12 h, so that data of the retry at 15:17 does not count for the next day.
 EARLY = timedelta(hours=6)
+# amenities runs weekly: it is started if its newest successful run was created longer ago than this. So a
+# failed or missed week is tried again the next day. It is half a day less than a week, so that a run that
+# was started some hours late does not move the next one to the day after.
+AMENITIES_AGE = timedelta(days=6.5)
 
 OK, FAILED, CONFIG, REFUSED = 0, 1, 2, 3
 
@@ -147,18 +152,28 @@ class Trigger:
         workflow = f"/repos/{self.repository}/actions/workflows/{name}.yml"
         answer = self._api("GET", f"{workflow}/runs?per_page=30")
         try:
-            active = any(run["status"] != "completed" for run in json.loads(answer)["workflow_runs"])
+            listed = json.loads(answer)["workflow_runs"]
+            active = any(run["status"] != "completed" for run in listed)
+            recent = name == "amenities" and not active and self._succeeded_recently(listed)
         except (ValueError, KeyError, TypeError):
             raise Retry("the list of runs is unreadable") from None
         if active:
             log.info("%s: a run is active, nothing to do", name)
         elif name == "daily" and self._is_published():
             return
+        elif recent:
+            log.info("%s: the newest successful run is recent, nothing to do", name)
         elif self.dry_run:
             log.info("%s: dry run, would start the workflow", name)
         else:
             self._api("POST", f"{workflow}/dispatches", json.dumps({"ref": "main"}).encode())
             log.info("%s: workflow started", name)
+
+    def _succeeded_recently(self, runs: list) -> bool:
+        """Whether a successful run is young enough. A time that cannot be read raises ValueError or TypeError."""
+        times = [datetime.fromisoformat(run["created_at"]) for run in runs if run["conclusion"] == "success"]
+        # A time without time zone cannot be subtracted and raises TypeError.
+        return any(self._now() - created <= AMENITIES_AGE for created in times)
 
     def _is_published(self) -> bool:
         """Whether the data of today is published already. If in doubt it is not."""
@@ -245,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         return trigger.check(args.once)
     log.info("started for %s%s", repository, " (dry run)" if args.dry_run else "")
-    # One thread per workflow, so that the retries of one do not delay the other.
+    # One thread per workflow, so that the retries of one do not delay the others.
     threads = [threading.Thread(target=trigger.run_forever, args=(name,), daemon=True) for name in SLOTS]
     for thread in threads:
         thread.start()

@@ -63,6 +63,49 @@ jobs:
           fi
           python -B -m ev_price_data.run "${args[@]}"
 
+      # The places near Superchargers are published with the prices, at the top of both publications. They
+      # are made by another workflow. Nothing about them may fail the run or hold back the prices. The file
+      # stays outside the publications until a build has checked its own files.
+      - name: Get the places near Superchargers
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          directory="$RUNNER_TEMP/amenities"
+          mkdir -p "$directory"
+          # A file is used only if it is complete and valid.
+          accept() {
+            python -B -c '
+          import json, sys
+          with open(sys.argv[1], "rb") as file:
+              data = json.load(file)
+          sys.exit(not (data["schema"] == 1 and isinstance(data["sites"], list) and data["sites"]))
+          ' "$directory/part" && mv "$directory/part" "$directory/amenities.json"
+          }
+          # First from their branch, then as they are published now.
+          if timeout 60 git fetch --depth=1 origin refs/heads/amenities \
+              && git show FETCH_HEAD:amenities.json > "$directory/part" && accept; then
+            exit 0
+          fi
+          echo "The branch amenities gave no valid file, so the published one is read."
+          # The name of the host is in lower case, the path is not changed.
+          owner="${GITHUB_REPOSITORY%%/*}"
+          PAGES_URL="https://${owner,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          if curl --fail --silent --show-error --location --connect-timeout 10 --max-time 60 --retry 2 \
+              --retry-max-time 120 --output "$directory/part" "$PAGES_URL/amenities.json" && accept; then
+            exit 0
+          fi
+          echo "::warning::Published without the places near Superchargers: there is no valid amenities.json."
+
+      - name: Add the places to the first publication
+        continue-on-error: true
+        run: |
+          file="$RUNNER_TEMP/amenities/amenities.json"
+          if [ -f "$file" ]; then
+            cp "$file" public-first/amenities.json
+          fi
+
       - name: Upload the first Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -128,6 +171,15 @@ jobs:
           complete "$FIRST_ID" "$FIRST_OUTCOME" || result=1
           complete "$ID" "$OUTCOME" || result=1
           exit "$result"
+
+      - name: Add the places to the full publication
+        if: ${{ steps.first_build.outputs.kept_sources != '' }}
+        continue-on-error: true
+        run: |
+          file="$RUNNER_TEMP/amenities/amenities.json"
+          if [ -f "$file" ]; then
+            cp "$file" public/amenities.json
+          fi
 
       - name: Upload Pages artifact
         if: ${{ steps.first_build.outputs.kept_sources != '' }}

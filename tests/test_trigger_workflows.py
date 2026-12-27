@@ -30,6 +30,13 @@ def index(created):
     return 200, {}, json.dumps({"created": created.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode()
 
 
+def finished(*results):
+    """Completed runs, each given as (conclusion, time of creation)."""
+    listed = [{"status": "completed", "conclusion": conclusion, "created_at": created.strftime("%Y-%m-%dT%H:%M:%SZ")}
+              for conclusion, created in results]
+    return 200, {}, json.dumps({"workflow_runs": listed}).encode()
+
+
 IDLE = runs("completed")
 STARTED = 200, {}, b'{"workflow_run_id": 1}'
 MISSING = 404, {}, b""
@@ -85,6 +92,8 @@ class SlotTest(unittest.TestCase):
         self.assertEqual(tw.next_slot("status-fr", at(26, 3, 6, 59)), at(26, 3, 7))
         self.assertEqual(tw.next_slot("daily", at(26, 3, 17)), at(26, 9, 17))
         self.assertEqual(tw.next_slot("daily", at(26, 9, 18)), at(26, 15, 17))
+        self.assertEqual(tw.next_slot("amenities", at(26, 1, 46)), at(26, 1, 47))
+        self.assertEqual(tw.next_slot("amenities", at(26, 1, 47)), at(27, 1, 47))
 
     def test_day_change(self):
         self.assertEqual(tw.next_slot("status-fr", at(26, 23, 40)), at(27, 0, 7))
@@ -113,6 +122,52 @@ class DailyDaysTest(Quiet):
 
     def test_check_before_the_first_slot_belongs_to_the_day_before(self):
         self.assertFalse(self.starts(at(26, 3, 17), at(27, 2)))
+
+
+class AmenitiesTest(Quiet):
+    NOW = at(28, 1, 47)
+
+    def methods(self, answer, dry_run=False):
+        trigger, github, _ = make(answer, STARTED, now=self.NOW, dry_run=dry_run)
+        self.assertEqual(trigger.check("amenities"), tw.OK)
+        return github.methods
+
+    def test_not_started_after_a_recent_success(self):
+        for age in (timedelta(), timedelta(days=6), timedelta(days=6.5)):
+            self.assertEqual(self.methods(finished(("success", self.NOW - age))), ["GET"], age)
+
+    def test_started_after_an_old_success(self):
+        for age in (timedelta(days=6.5, seconds=1), timedelta(days=7), timedelta(days=30)):
+            self.assertEqual(self.methods(finished(("success", self.NOW - age))), ["GET", "POST"], age)
+
+    def test_started_without_a_success(self):
+        yesterday = self.NOW - timedelta(days=1)
+        for answer in (finished(), finished(("failure", yesterday), ("cancelled", yesterday))):
+            self.assertEqual(self.methods(answer), ["GET", "POST"])
+
+    def test_failed_week_is_tried_again(self):
+        answer = finished(("failure", self.NOW - timedelta(days=1)), ("success", self.NOW - timedelta(days=8)))
+        self.assertEqual(self.methods(answer), ["GET", "POST"])
+
+    def test_newest_success_counts(self):
+        answer = finished(("success", self.NOW - timedelta(days=14)), ("success", self.NOW - timedelta(days=2)))
+        self.assertEqual(self.methods(answer), ["GET"])
+
+    def test_dispatch_url(self):
+        trigger, github, _ = make(finished(), STARTED, now=self.NOW)
+        self.assertEqual(trigger.check("amenities"), tw.OK)
+        self.assertTrue(github.requests[1][1].endswith("/actions/workflows/amenities.yml/dispatches"))
+
+    def test_dry_run_only_reads(self):
+        self.assertEqual(self.methods(finished(), dry_run=True), ["GET"])
+
+    def test_unreadable_time_never_starts(self):
+        for created in ("yesterday", "2026-12-27T01:47:00", None, 5):
+            listed = [{"status": "completed", "conclusion": "success", "created_at": created}]
+            answer = 200, {}, json.dumps({"workflow_runs": listed}).encode()
+            trigger, github, _ = make(*[answer] * 4, now=self.NOW)
+            self.assertEqual(trigger.check("amenities"), tw.FAILED, created)
+            self.assertEqual(github.methods, ["GET"] * 4)
 
 
 class CheckTest(Quiet):

@@ -1,0 +1,90 @@
+name: Places near Superchargers
+
+on:
+  schedule:
+    - cron: "47 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      accept_drop:
+        description: "Accept a drop of more than 30%"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: amenities
+  cancel-in-progress: false
+
+jobs:
+  update-amenities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run unit tests
+        run: python -B -m unittest
+
+      # Only a missing branch means that this is the first run. Any failure to read the branch fails the run.
+      - name: Get the previous file
+        id: previous
+        run: |
+          status=0
+          git ls-remote --exit-code --heads origin refs/heads/amenities || status=$?
+          case "$status" in
+            0)
+              git fetch --depth=1 origin refs/heads/amenities
+              git show FETCH_HEAD:amenities.json > "$RUNNER_TEMP/previous-amenities.json"
+              echo "file=$RUNNER_TEMP/previous-amenities.json" >> "$GITHUB_OUTPUT"
+              ;;
+            2)
+              echo "There is no branch amenities yet, so this is the first run."
+              ;;
+            *)
+              echo "::error::The branches of the repository cannot be read (status $status)."
+              exit 1
+              ;;
+          esac
+
+      - name: Collect the places
+        env:
+          ACCEPT_DROP: ${{ inputs.accept_drop }}
+          PREVIOUS: ${{ steps.previous.outputs.file }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          mkdir -p out-amenities
+          args=(--output out-amenities/amenities.json)
+          if [ -n "$PREVIOUS" ]; then
+            args+=(--previous "$PREVIOUS")
+          fi
+          if [ "$ACCEPT_DROP" = true ]; then
+            args+=(--accept-drop)
+          fi
+          python -B -m ev_price_data.amenities "${args[@]}"
+
+      - name: Publish orphan amenities branch
+        run: |
+          cat > out-amenities/README.md <<'EOF'
+          # Places near Superchargers (`amenities`)
+
+          Generated weekly from OpenStreetMap, © OpenStreetMap contributors, under
+          [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+          The format is described in `docs/format.md` of the `main` branch.
+          This branch is replaced on every run so no history accumulates.
+          EOF
+          cd out-amenities
+          git init -b amenities
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md amenities.json
+          git commit -m "Update places near Superchargers"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:amenities
