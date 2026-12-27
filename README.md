@@ -221,3 +221,16 @@ python -m unittest
 ## Licences
 
 Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` is a separate database under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
+
+[NOTICE.md](NOTICE.md) lists every source with its credit, licence, links and changes. The notice for Switzerland and Liechtenstein is [docs/NOTICE-sfoe.md](docs/NOTICE-sfoe.md), published as `sfoe/NOTICE.md`. The daily workflow publishes these files and `LICENSE-DATA.md` with the data.
+
+- **Exchange rates**: `history/eurofxref-daily.xml` holds the reference rates of the European Central Bank, unchanged and not under ODbL. They are available free of charge at <https://www.ecb.europa.eu>.
+- **Natural Earth**: the outline of Germany in the code is simplified from [Natural Earth](https://www.naturalearthdata.com/) (public domain, as noted in the code).
+
+A new source needs its terms in three places:
+
+1. `SOURCE_DESCRIPTIONS` in `ev_price_data/run.py`: name, credit, licence with its link, note on changes and link to the source.
+2. `NOTICE.md`, or `docs/NOTICE-sfoe.md` for the Swiss dataset. A unit test compares both with `SOURCE_DESCRIPTIONS`.
+3. The licence information of every app that shows this data.
+
+A published file under other terms also needs its own statement in `LICENSE-DATA.md`.

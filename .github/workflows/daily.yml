@@ -106,6 +106,14 @@ jobs:
             cp "$file" public-first/amenities.json
           fi
 
+      # They are part of the repository, so a failure here is a mistake and stops the publication.
+      - name: Add the licence files to the first publication
+        run: |
+          cp LICENSE-DATA.md NOTICE.md public-first/
+          if [ -d public-first/sfoe ]; then
+            cp docs/NOTICE-sfoe.md public-first/sfoe/NOTICE.md
+          fi
+
       - name: Upload the first Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
@@ -179,6 +187,14 @@ jobs:
           file="$RUNNER_TEMP/amenities/amenities.json"
           if [ -f "$file" ]; then
             cp "$file" public/amenities.json
+          fi
+
+      - name: Add the licence files to the full publication
+        if: ${{ steps.first_build.outputs.kept_sources != '' }}
+        run: |
+          cp LICENSE-DATA.md NOTICE.md public/
+          if [ -d public/sfoe ]; then
+            cp docs/NOTICE-sfoe.md public/sfoe/NOTICE.md
           fi
 
       - name: Upload Pages artifact

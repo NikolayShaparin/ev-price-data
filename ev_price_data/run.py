@@ -130,6 +130,7 @@ _MOBIDATA_CHANGES = (
     CHANGES + f" Obtained via MobiData BW OCPDB ({_MOBIDATA_PAGE}, dl-de/by-2-0,"
     " https://www.govdata.de/dl-de/by-2-0)."
 )
+_CORRECTED = " Some prices were corrected or completed from those that the operator publishes."
 _BE_EXPORT_CHANGES = (
     CHANGES
     + " Derived from open EV charging data published via the Belgian National Access Point"
@@ -153,6 +154,7 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         name="QualiCharge (France)",
         credit="DGEC / QualiCharge",
         licence=LO_2,
+        changes=CHANGES + _CORRECTED,
         url="https://www.data.gouv.fr/datasets/infrastructures-de-recharge-pour-vehicules-electriques-donnees-ouvertes",
     ),
     "ndw": SourceDescription(
@@ -165,7 +167,7 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         name="Eco-Movement via OCPDB (Germany)",
         credit="Eco-Movement, MobiData BW",
         licence=CC_BY_4,
-        changes=_MOBIDATA_CHANGES,
+        changes=_MOBIDATA_CHANGES + _CORRECTED,
         url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_chargecloud": SourceDescription(

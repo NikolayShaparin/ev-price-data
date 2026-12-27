@@ -9,6 +9,7 @@ The dataset is a set of static JSON files (UTF-8, no byte order mark) below one 
 | `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
 | `sfoe/index.json`, `sfoe/all/…`, `sfoe/fast/…` | Switzerland and Liechtenstein, as a separate dataset of the same format |
 | `amenities.json` | [Places near Tesla Superchargers](#places-near-tesla-superchargers-amenitiesjson), as a separate database with its own format. It can be missing |
+| `LICENSE-DATA.md`, `NOTICE.md`, `sfoe/NOTICE.md` | Licences of the files, and the sources with their credits and changes |
 
 The dataset is under ODbL 1.0, but records of sources listed as CC BY 4.0 stay under that licence. The dataset below `sfoe/` is **not** under ODbL: its `index.json` states the terms of the Swiss Federal Office of Energy, which require the source to be given and permission for commercial use. It can be missing, for example while its source fails; clients then show the rest.
 
