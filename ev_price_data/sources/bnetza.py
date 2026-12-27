@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from ..download import download
+from ..download import DownloadError, download
 from ..model import ChargingPoint, Current, normalise_evse_id
 from ..outline import is_inside_or_near
 from .germany_outline import OUTLINE
@@ -68,7 +68,13 @@ _BORDER_MARGIN_KM = 5
 def download_files(directory: Path) -> Path:
     """Downloads the newest file that the page links to, under its own name."""
     page = directory / "page.html"
-    download(PAGE_URL, page)
+    try:
+        download(PAGE_URL, page)
+    except DownloadError as error:
+        if error.status != 404:
+            raise
+        # The site can answer 404 for this address although the page exists. With a query it is found.
+        download(f"{PAGE_URL}?r=1", page)
     links: list[tuple[date, str, str]] = []
     for link in _LINK.findall(page.read_text(encoding="utf-8", errors="replace")):
         url = html.unescape(link)

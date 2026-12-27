@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from ev_price_data.download import DownloadError
 from ev_price_data.model import Current
 from ev_price_data.sources import bnetza
 from ev_price_data.tesla import is_operated_by_tesla
@@ -206,6 +207,29 @@ class BnetzaTest(unittest.TestCase):
             path = bnetza.download_files(self.directory)
         self.assertEqual(path.name, _NAME)
         self.assertEqual(requested, [bnetza.PAGE_URL, f"{base}2026-12-08.csv"])
+
+    def test_page_that_is_not_found_is_asked_with_a_query(self) -> None:
+        link = f"https://data.bundesnetzagentur.de/x/{_NAME}"
+        for status, expected in (
+            (404, [bnetza.PAGE_URL, f"{bnetza.PAGE_URL}?r=1", link]),
+            (403, [bnetza.PAGE_URL]),
+            (None, [bnetza.PAGE_URL]),
+        ):
+            requested: list[str] = []
+
+            def fake(url: str, target: Path) -> None:
+                requested.append(url)
+                if url == bnetza.PAGE_URL:
+                    raise DownloadError("failed", status)
+                target.write_text(f'<a href="{link}">', encoding="utf-8")
+
+            with self.subTest(status), patch.object(bnetza, "download", fake):
+                if status == 404:
+                    self.assertEqual(bnetza.download_files(self.directory).name, _NAME)
+                else:
+                    with self.assertRaises(DownloadError):
+                        bnetza.download_files(self.directory)
+                self.assertEqual(requested, expected)
 
     def test_page_without_link(self) -> None:
         def fake(url: str, target: Path) -> None:
