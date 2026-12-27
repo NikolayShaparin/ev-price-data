@@ -144,6 +144,25 @@ def read_points(points: Path, tariffs: Path, problems: Counter[str]) -> Iterator
     yield from with_current_rules(_without_doubtful_unmarked(result), problems)
 
 
+def data_time(points: Path, tariffs: Path, run_time: datetime) -> datetime:
+    """The newest time that the files state: `date_maj` of a point or the last update of a tariff.
+
+    Times after `run_time` and placeholders do not count. `run_time` if no other time is left.
+    """
+
+    def stated() -> Iterator[datetime | None]:
+        for row in _rows(points):
+            yield _start_of_day(row["date_maj"], _AREAS[0].time_zone)
+        for row in _rows(tariffs):
+            try:
+                yield _moment(json.loads(row["raw"]).get("last_updated"))
+            except (AttributeError, KeyError, ValueError):
+                continue
+
+    usable = (t for t in stated() if t is not None and not ocpi.is_placeholder(t) and t <= run_time)
+    return max(usable, default=run_time)
+
+
 def with_current_rules(points: Iterable[ChargingPoint], problems: Counter[str]) -> Iterator[ChargingPoint]:
     """Points with the prices for which the source is known to be wrong or incomplete corrected or unknown.
 
@@ -321,8 +340,13 @@ def _updated(versions: Iterable[_Version], changed_on: str, time_zone: str) -> d
     ]
     if times:
         return max(times)
+    return _start_of_day(changed_on, time_zone)
+
+
+def _start_of_day(text: str, time_zone: str) -> datetime | None:
+    """None if `text` is no date, or a placeholder."""
     try:
-        day = date.fromisoformat(changed_on.strip())
+        day = date.fromisoformat(text.strip())
     except ValueError:
         return None
     return None if ocpi.is_placeholder(day) else datetime.combine(day, time(), ZoneInfo(time_zone))

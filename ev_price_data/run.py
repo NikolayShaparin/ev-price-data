@@ -76,8 +76,11 @@ CC0_1 = Licence("CC0-1.0", "https://creativecommons.org/publicdomain/zero/1.0/")
 LO_2 = Licence("LO-2.0", "https://github.com/etalab/licence-ouverte/blob/master/LO.md")
 SFOE_LICENCE = Licence(
     "Open use (source required; commercial use requires permission)",
-    "https://opendata.swiss/de/dataset/ladestationen-fuer-elektroautos",
+    "https://github.com/SFOE/ichtankestrom_Documentation/blob/main/How%20to%20access%20the%20data.md",
 )
+_MOBIDATA_PAGE = "https://mobidata-bw.de/dataset/e-ladesaulen"
+_DE_EXPORT_PAGE = "https://charging.appmire.be"
+_OSM_PAGE = "https://www.openstreetmap.org/copyright"
 
 
 RATES_FILE = "history/eurofxref-daily.xml"
@@ -119,10 +122,13 @@ class SourceDescription:
     credit: str
     licence: Licence
     changes: str = CHANGES
+    url: str | None = None
+    """Page of the source or its dataset."""
 
 
 _MOBIDATA_CHANGES = (
-    CHANGES + " Obtained via MobiData BW OCPDB (https://mobidata-bw.de/dataset/e-ladesaulen, dl-de/by-2-0)."
+    CHANGES + f" Obtained via MobiData BW OCPDB ({_MOBIDATA_PAGE}, dl-de/by-2-0,"
+    " https://www.govdata.de/dl-de/by-2-0)."
 )
 _BE_EXPORT_CHANGES = (
     CHANGES
@@ -147,128 +153,149 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         name="QualiCharge (France)",
         credit="DGEC / QualiCharge",
         licence=LO_2,
+        url="https://www.data.gouv.fr/datasets/infrastructures-de-recharge-pour-vehicules-electriques-donnees-ouvertes",
     ),
     "ndw": SourceDescription(
         name="NDW DOT-NL (Netherlands)",
         credit="NDW / DOT-NL",
         licence=CC0_1,
+        url="https://docs.ndw.nu/algemeen/data-gebruiksvoorwaarden/",
     ),
     "ocpdb/datex2_ecomovement": SourceDescription(
         name="Eco-Movement via OCPDB (Germany)",
         credit="Eco-Movement, MobiData BW",
         licence=CC_BY_4,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_chargecloud": SourceDescription(
         name="chargecloud via OCPDB (Germany)",
         credit="chargecloud GmbH, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_enbw": SourceDescription(
         name="EnBW via OCPDB (Germany)",
         credit="EnBW AG, MobiData BW",
         licence=CC_BY_4,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_smatrics": SourceDescription(
         name="SMATRICS via OCPDB (Germany)",
         credit="SMATRICS, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_ewe": SourceDescription(
         name="EWE via OCPDB (Germany)",
         credit="EWE, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_inergia": SourceDescription(
         name="INERGIA via OCPDB (Germany)",
         credit="INERGIA GmbH, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_taubert": SourceDescription(
         name="Taubert Consulting via OCPDB (Germany)",
         credit="Taubert Consulting GmbH, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_wirelane": SourceDescription(
         name="Wirelane via OCPDB (Germany)",
         credit="Wirelane GmbH, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "ocpdb/datex2_e_clearing_net": SourceDescription(
         name="e-clearing.net via OCPDB (Germany)",
         credit="smartlab / e-clearing.net, MobiData BW",
         licence=CC0_1,
         changes=_MOBIDATA_CHANGES,
+        url=_MOBIDATA_PAGE,
     ),
     "charging_export_de/mob-chargecloudgmbh": SourceDescription(
         name="chargecloud via charging export (Germany)",
         credit="chargecloud GmbH, Mobilithek, jeroentrappers/charging",
         licence=CC0_1,
         changes=_DE_EXPORT_CHANGES,
+        url=_DE_EXPORT_PAGE,
     ),
     "charging_export_de/mob-enbwag": SourceDescription(
         name="EnBW via charging export (Germany)",
         credit="EnBW AG, Mobilithek, jeroentrappers/charging",
         licence=CC_BY_4,
         changes=_DE_EXPORT_CHANGES,
+        url=_DE_EXPORT_PAGE,
     ),
     "charging_export_de/mob-desma": SourceDescription(
         name="SMATRICS via charging export (Germany)",
         credit="SMATRICS, Mobilithek, jeroentrappers/charging",
         licence=CC0_1,
         changes=_DE_EXPORT_CHANGES,
+        url=_DE_EXPORT_PAGE,
     ),
     "charging_export/ecomovement": SourceDescription(
         name="Eco-Movement via charging export (Belgium)",
         credit="Eco-Movement, transportdata.be, jeroentrappers/charging",
         licence=CC_BY_4,
         changes=_BE_EXPORT_CHANGES,
+        url="https://transportdata.be/dataset/public-charging-infrastructure-static-dataset-selected-cpos-datex-ii",
     ),
     "charging_export/monta": SourceDescription(
         name="Monta via charging export (Belgium)",
         credit="Monta, transportdata.be, jeroentrappers/charging",
         licence=CC_BY_4,
         changes=_BE_EXPORT_CHANGES,
+        url="https://transportdata.be/dataset/public_charging_infrastructure_monta",
     ),
     "charging_export/indigo": SourceDescription(
         name="Group INDIGO via charging export (Belgium)",
         credit="Group INDIGO, transportdata.be, jeroentrappers/charging",
         licence=ODBL,
         changes=_BE_EXPORT_CHANGES,
+        url="https://transportdata.be/dataset/indigo-open-data-evcharging",
     ),
     "bnetza": SourceDescription(
         name="Bundesnetzagentur charging register (Germany)",
         credit="Bundesnetzagentur.de",
         licence=CC_BY_4,
         changes=_BNETZA_CHANGES,
+        url=bnetza.PAGE_URL,
     ),
     "osm": SourceDescription(
         name="OpenStreetMap (Italy, San Marino, Vatican City)",
-        credit="OpenStreetMap contributors",
+        credit="© OpenStreetMap contributors",
         licence=ODBL,
         changes=_OSM_CHANGES,
+        url=_OSM_PAGE,
     ),
     "osm_cz": SourceDescription(
         name="OpenStreetMap (Czechia)",
-        credit="OpenStreetMap contributors",
+        credit="© OpenStreetMap contributors",
         licence=ODBL,
         changes=_OSM_CHANGES,
+        url=_OSM_PAGE,
     ),
     "sfoe": SourceDescription(
         name="SFOE ich tanke strom (Switzerland, Liechtenstein)",
-        credit="Swiss Federal Office of Energy (SFOE), ich tanke strom",
+        credit="Swiss Federal Office of Energy (SFOE), Ladestationen für Elektroautos (ich-tanke-strom.ch)",
         licence=SFOE_LICENCE,
         changes=(
             "Converted to another format. Prices were converted to include VAT;"
             " unclear prices, duplicates and Tesla sites were left out."
         ),
+        url="https://opendata.swiss/de/dataset/ladestationen-fuer-elektroautos",
     ),
 }
 """Every source key that may be published, with its required credit and licence."""
@@ -312,7 +339,8 @@ class SourceAdapter:
 
 def _fetch_france(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
     points_file, tariffs_file = france.download_files(directory)
-    return list(france.read_points(points_file, tariffs_file, problems)), now
+    points = list(france.read_points(points_file, tariffs_file, problems))
+    return points, france.data_time(points_file, tariffs_file, now)
 
 
 def _fetch_netherlands(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -1133,6 +1161,7 @@ def _source_infos(
             licence=description.licence,
             updated=updated,
             changes=description.changes,
+            url=description.url,
         )
     return infos
 

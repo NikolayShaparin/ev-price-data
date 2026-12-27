@@ -11,7 +11,7 @@ import threading
 import unittest
 from collections import Counter
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -214,6 +214,37 @@ class RunPipelineTest(unittest.TestCase):
         index = json.loads((output / "index.json").read_bytes())
         self.assertEqual(1, index["sites"])  # old_tesla stripped on step 6!
         self.assertEqual("2026-06-29T12:00:00Z", index["sources"]["direct"]["updated"])
+
+    def test_url_is_published_and_a_previous_index_without_it_is_used(self):
+        self.descriptions["direct"] = replace(self.descriptions["direct"], url="https://example.org/dataset")
+        adapters = (_adapter("direct", _points("direct")),)
+        previous, _, _ = self.run_once("before", now=NOW - DAY, main_adapters=adapters, sfoe_adapter=None)
+        index = json.loads((previous / "index.json").read_bytes())
+        del index["sources"]["direct"]["url"]
+        (previous / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+        output, summary, _ = self.run_once(
+            "after", now=NOW, main_adapters=(_failing_adapter("direct"),), sfoe_adapter=None, previous_dir=previous
+        )
+        self.assertEqual([], summary.report.errors)
+        index = json.loads((output / "index.json").read_bytes())
+        self.assertEqual(1, index["schema"])
+        self.assertEqual("https://example.org/dataset", index["sources"]["direct"]["url"])
+
+    def test_prices_expire_after_the_run_however_old_the_data_is(self):
+        adapters = (_adapter("direct", _points("direct"), data_time=NOW - 30 * DAY),)
+        previous, _, _ = self.run_once("read", now=NOW, main_adapters=adapters, sfoe_adapter=None)
+        for days, priced in ((13, 1), (15, 0)):
+            with self.subTest(days=days):
+                output, _, _ = self.run_once(
+                    f"after-{days}",
+                    now=NOW + days * DAY,
+                    main_adapters=(_failing_adapter("direct"),),
+                    sfoe_adapter=None,
+                    previous_dir=previous,
+                )
+                source = json.loads((output / "index.json").read_bytes())["sources"]["direct"]
+                self.assertEqual((priced, "2026-06-01T12:00:00Z"), (source["pricedPoints"], source["updated"]))
 
     def test_sudden_drop_rejected_unless_accept_drop_set(self):
         many = [point(tariff("0.49"), source="direct", operator=f"Op {i}", latitude=48.1 + i * 0.001) for i in range(10)]
@@ -1294,6 +1325,26 @@ class GermanSourcesTest(_BuildTest):
         register = SOURCE_DESCRIPTIONS["bnetza"]
         self.assertEqual(("Bundesnetzagentur.de", "CC-BY-4.0"), (register.credit, register.licence.name))
         self.assertIn(run.bnetza.PAGE_URL, register.changes)
+
+    def test_links_and_credits_of_the_sources(self):
+        for key, description in SOURCE_DESCRIPTIONS.items():
+            with self.subTest(key):
+                self.assertRegex(description.url or "", "^https://")
+        for key in ("osm", "osm_cz"):
+            self.assertEqual("© OpenStreetMap contributors", SOURCE_DESCRIPTIONS[key].credit)
+        self.assertIn("Ladestationen für Elektroautos", SOURCE_DESCRIPTIONS["sfoe"].credit)
+        self.assertIn("https://www.govdata.de/dl-de/by-2-0", SOURCE_DESCRIPTIONS["ocpdb/datex2_enbw"].changes)
+
+    def test_data_time_of_france_is_that_of_its_files(self):
+        dated = datetime(2026, 6, 30, tzinfo=UTC)
+        files = Path("points.csv"), Path("tariffs.csv")
+        with (
+            patch.object(run.france, "download_files", return_value=files),
+            patch.object(run.france, "read_points", return_value=iter(())),
+            patch.object(run.france, "data_time", return_value=dated) as data_time,
+        ):
+            self.assertEqual(([], dated), run._fetch_france(self.root, Counter(), NOW))
+        data_time.assert_called_once_with(*files, NOW)
 
     def test_export_gives_way_to_ocpdb(self):
         published = self.second_build()

@@ -64,6 +64,22 @@ class CheckDatasetTest(unittest.TestCase):
         self.change("index.json", lambda i: (i.pop("licence"), i.update(schema=2), i["sources"]["test"].pop("credit")))
         self.assert_errors("licence is missing", "unusable schema", "source test: credit is missing")
 
+    def test_url_of_a_source(self):
+        self.change("index.json", lambda i: i["sources"]["test"].update(url="https://example.org/dataset"))
+        self.assertEqual(Report(), self.check())
+
+    def test_url_of_a_source_that_is_not_https(self):
+        for url in ("http://example.org", "https://", "https:///path", "example.org", "https://a b", "", 1):
+            with self.subTest(url=url):
+                self.change("index.json", lambda i: i["sources"]["test"].update(url=url))
+                self.assert_errors("source test: unusable url")
+
+    def test_previous_index_without_url(self):
+        previous = self.read("index.json")
+        self.assertNotIn("url", previous["sources"]["test"])
+        self.change("index.json", lambda i: i["sources"]["test"].update(url="https://example.org/dataset"))
+        self.assertEqual(Report(), self.check(previous_index=previous))
+
     def test_source_not_described_or_counted_wrongly(self):
         self.change("index.json", lambda i: i["sources"].clear())
         self.assert_errors("source test is not described")

@@ -38,6 +38,8 @@ class SourceInfo:
     """The moment to which the data of the source refers."""
     changes: str = CHANGES
     """The note that the data was changed, which licences such as CC BY require."""
+    url: str | None = None
+    """Page of the source or its dataset, an `https` address."""
 
     def __post_init__(self) -> None:
         if self.updated.tzinfo is None:
@@ -135,6 +137,7 @@ def _sources(sites: Iterable[Site], sources: Mapping[str, SourceInfo]) -> Record
             licence=sources[key].licence.name,
             licenceUrl=sources[key].licence.url,
             changes=sources[key].changes,
+            url=sources[key].url,
             updated=timestamp(sources[key].updated),
             points=points[key],
             pricedPoints=priced[key],

@@ -23,7 +23,7 @@ from ev_price_data.model import (
     Tax,
 )
 from ev_price_data.prices import price_of
-from ev_price_data.sources.france import read_points, with_current_rules
+from ev_price_data.sources.france import data_time, read_points, with_current_rules
 
 NOW = datetime(2026, 7, 1, 12, tzinfo=UTC)
 ID = "FRABCE1"
@@ -66,13 +66,16 @@ class FranceTest(unittest.TestCase):
     def read(self, points: list[dict[str, str]], tariffs: list[dict[str, str]]) -> list[ChargingPoint]:
         self.problems: Counter[str] = Counter()
         with tempfile.TemporaryDirectory() as directory:
-            paths = Path(directory, "points.csv"), Path(directory, "tariffs.csv")
-            for path, rows, example in zip(paths, (points, tariffs), (POINT, tariff_row()), strict=True):
-                with path.open("w", encoding="utf-8", newline="") as file:
-                    writer = csv.DictWriter(file, list(example))
-                    writer.writeheader()
-                    writer.writerows(rows)
-            return list(read_points(*paths, self.problems))
+            return list(read_points(*self.write(Path(directory), points, tariffs), self.problems))
+
+    def write(self, directory: Path, points: list[dict[str, str]], tariffs: list[dict[str, str]]) -> tuple[Path, Path]:
+        paths = directory / "points.csv", directory / "tariffs.csv"
+        for path, rows, example in zip(paths, (points, tariffs), (POINT, tariff_row()), strict=True):
+            with path.open("w", encoding="utf-8", newline="") as file:
+                writer = csv.DictWriter(file, list(example))
+                writer.writeheader()
+                writer.writerows(rows)
+        return paths
 
     def point(self, *tariffs: dict[str, str], **fields: str) -> ChargingPoint:
         [point] = self.read([POINT | fields], list(tariffs))
@@ -87,6 +90,37 @@ class FranceTest(unittest.TestCase):
 
     def price(self, *tariffs: dict[str, str]) -> Tariff | None:
         return price_of(self.point(*tariffs), NOW, {})
+
+
+class DataTimeTest(FranceTest):
+    def data_time(self, days: list[str], updates: list[str]) -> datetime:
+        points = [POINT | {"date_maj": day} for day in days]
+        tariffs = [tariff_row(element(energy()), last_updated=update) for update in updates]
+        with tempfile.TemporaryDirectory() as directory:
+            return data_time(*self.write(Path(directory), points, tariffs), NOW)
+
+    def test_newest_date_of_a_point(self):
+        expected = datetime(2026, 6, 30, tzinfo=ZoneInfo("Europe/Paris"))
+        self.assertEqual(expected, self.data_time(["2026-06-30", "2026-06-01"], ["2026-06-29T08:00:00Z"]))
+
+    def test_newest_update_of_a_tariff(self):
+        expected = datetime(2026, 6, 30, 8, tzinfo=UTC)
+        self.assertEqual(expected, self.data_time(["2026-06-29"], ["2026-06-30T08:00:00Z", "2026-06-01T00:00:00Z"]))
+
+    def test_dates_after_the_run_do_not_count(self):
+        expected = datetime(2026, 6, 30, tzinfo=ZoneInfo("Europe/Paris"))
+        self.assertEqual(expected, self.data_time(["2026-06-30", "2027-01-01"], ["2026-07-01T12:00:01Z"]))
+        self.assertEqual(NOW, self.data_time(["2026-07-02"], ["2027-01-01T00:00:00Z"]))
+
+    def test_run_time_without_a_usable_date(self):
+        self.assertEqual(NOW, self.data_time([], []))
+        unusable = ["", "yesterday", "0001-01-01"]
+        self.assertEqual(NOW, self.data_time(unusable, ["", "0001-01-01T00:00:00Z", "2026-06-30T00:00:00"]))
+
+    def test_unreadable_tariff_is_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            rows = [tariff_row() | {"raw": raw} for raw in ("{", "[]", "{}")]
+            self.assertEqual(NOW, data_time(*self.write(Path(directory), [], rows), NOW))
 
 
 class PointTest(FranceTest):

@@ -153,7 +153,7 @@ _SOURCE: _Fields = (
         "points": _is_integer(0),
         "pricedPoints": _is_integer(0),
     },
-    {"licenceUrl": _is_text},
+    {"licenceUrl": _is_text, "url": _matches(r"https://[^\s/?#]+\S*")},
 )
 _TILE: _Fields = (
     {

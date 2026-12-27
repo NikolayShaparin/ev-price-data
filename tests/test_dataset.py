@@ -4,6 +4,7 @@ import math
 import re
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -90,11 +91,17 @@ class WriteDatasetTest(unittest.TestCase):
         index = json.loads(files["index.json"])
         self.assertEqual(index.keys(), documented.keys())
         [source] = documented["sources"].values()
-        self.assertEqual({*index["sources"]["test/example"], "licenceUrl"}, source.keys())
+        self.assertEqual({*index["sources"]["test/example"], "licenceUrl", "url"}, source.keys())
         self.assertEqual(CHANGES, source["changes"])
         classes = [c for site in all_tile["sites"] for c in site["classes"]]
         self.assertEqual(sum(c["points"] for c in classes), source["points"])
         self.assertEqual(sum(c["points"] for c in classes if "tariff" in c), source["pricedPoints"])
+
+    def test_url_of_a_source(self):
+        info = replace(INFO, url="https://example.org/dataset")
+        index = json.loads(self.write(point(PRICE), sources={"test": info})["index.json"])
+        self.assertEqual(1, index["schema"])
+        self.assertEqual("https://example.org/dataset", index["sources"]["test"]["url"])
 
     def test_layers(self):
         files = self.write(

@@ -311,9 +311,22 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
 | `licence` | string | Name or SPDX identifier of the licence | Never |
 | `licenceUrl` | string | Text or statement of the terms | No link is known |
 | `changes` | string | Note in English that and how the data was changed. Must be shown or linked together with the credit | Never |
-| `updated` | string | Moment to which the source's data refers. It stays unchanged while an earlier result is used again | Never |
+| `url` | string | Page of the source or its dataset, an `https` address | No link is known |
+| `updated` | string | Date that the source states for its data, or else the time of retrieval, [by source](#meaning-of-updated). It stays unchanged while an earlier result is used again | Never |
 | `points` | integer | Charging points from this source | Never |
 | `pricedPoints` | integer | Those among them with a tariff | Never |
+
+### Meaning of `updated`
+
+| Source | `updated` |
+|---|---|
+| `qualicharge` | The newest date in the source's own files: `date_maj` of a point (a date, taken as midnight in Paris) or the last update of a tariff. Dates after the run do not count. Without a usable date, the time of retrieval |
+| `ndw`, `ocpdb/…`, `sfoe` | Time of retrieval |
+| `charging_export/…`, `charging_export_de/…` | Time at which the export was generated, as it states |
+| `bnetza` | Day of the last update of the register, as the file or its name states it, at midnight in Germany |
+| `osm`, `osm_cz` | State of OpenStreetMap to which the answer of the server refers, the oldest one of its parts |
+
+Prices expire by the time of the last successful run of their source, not by `updated`.
 
 ### Example
 
@@ -335,6 +348,7 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
       "licence": "CC-BY-4.0",
       "licenceUrl": "https://creativecommons.org/licenses/by/4.0/",
       "changes": "Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out.",
+      "url": "https://example.org/dataset",
       "updated": "2026-12-25T02:40:00Z",
       "points": 6,
       "pricedPoints": 4
