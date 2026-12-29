@@ -202,6 +202,15 @@ Changes: Converted to another format. Prices were converted to include VAT; uncl
 
 `amenities.json` is a separate database, not part of the charging dataset. It can be missing.
 
+## Places near other DC chargers (`amenities/`)
+
+- Credit: © OpenStreetMap contributors
+- Licence: [ODbL-1.0](https://opendatacommons.org/licenses/odbl/1-0/)
+- Source: <https://www.openstreetmap.org/copyright>
+- Changes: only places within walking distance of DC chargers were selected and converted to another format.
+
+The files below `amenities/` are a separate database, not part of the charging dataset. They can be missing. The positions of the chargers are those of the charging dataset, from the sources listed above, and in Switzerland and Liechtenstein those of charging stations in OpenStreetMap. No data of the Swiss Federal Office of Energy is contained.
+
 ## Histories (`history/` and `sfoe/history/`)
 
 These files keep the last good result of each source for the next run. Their data has the same sources, credits and licences as listed above. The exception is the exchange rates, described above.

@@ -6,8 +6,9 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A price that is known only for another way of paying is published as approximate, with the reason, for the listed operators only.
 - Tesla sites are not included in the prices.
 - A separate file, `amenities.json`, lists [places near Tesla Superchargers](#places-near-tesla-superchargers) from OpenStreetMap, without prices.
+- The files below `amenities/` list [places near the DC chargers of other operators](#places-near-other-dc-chargers), by map area and also from OpenStreetMap.
 
-**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL), Italy and Czechia (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, the builder and workflow for the live status of France, and the collector and weekly workflow for the places near Tesla Superchargers exist.
+**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL), Italy and Czechia (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, the builder and workflow for the live status of France, the collector and weekly workflow for the places near Tesla Superchargers, and the collector for those near other DC chargers exist.
 
 ## Layout
 
@@ -32,6 +33,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `ev_price_data/amenities.py` | Collects the places near Tesla Superchargers |
 | `ev_price_data/dc_positions.py` | Finds the positions of the ad-hoc chargers with DC |
+| `ev_price_data/dc_amenities.py` | Collects the places near these positions, and checks the files |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `.github/workflows/status-fr.yml` | Publishes the live status of France |
 | `.github/workflows/amenities.yml` | Collects the places near Tesla Superchargers once a week |
@@ -122,6 +124,21 @@ The positions of the Superchargers and the places come from OpenStreetMap only; 
 - **Positions**: elements `amenity=charging_station` with "Tesla" in `brand`, `operator`, `network` or `name`, in Europe (34 to 72 degrees north, 25 degrees west to 45 degrees east) and on the Canary Islands and Madeira. Those that say "destination" and not "supercharger" are left out. Positions closer than 100 m to each other become one.
 - **Server**: [overpass-api.de](https://overpass-api.de/), which is told the address of this repository in the User-Agent. One request at a time: one for the positions, then one per 25 positions, with pauses of 15 seconds. Each request has up to 5 attempts.
 - **Safeguards**: the run fails, nothing is published and the previous file stays if a request fails for good, an answer is incomplete (it carries a `remark`), there are fewer than 1,500 positions on a first run, or there are more than 30% fewer positions or places than in the previous file. It also fails if the previous file cannot be used, or if the server asks for a pause of more than 5 minutes. To accept a drop or an unusable previous file, start the workflow manually with `accept_drop`; without a usable previous file there must still be 1,500 positions.
+
+## Places near other DC chargers
+
+The files below `amenities/` hold the places near the DC chargers of other operators, by map area. They are described in [docs/format.md](docs/format.md#places-near-other-dc-chargers-amenities).
+
+```sh
+python -B -m ev_price_data.dc_amenities collect --dataset-url URL --output DIRECTORY [--previous DIRECTORY] [--accept-drop] [--user-agent TEXT]
+python -B -m ev_price_data.dc_amenities check DIRECTORY
+```
+
+`collect` creates the directory `--output`, which must not exist yet. It takes about 2 hours, mostly pauses. `--user-agent` replaces the one with the address of this repository, for runs by hand. `check` fails if the index is unusable, or if a file that it lists is missing or changed.
+
+- **Positions**: those of the sites with DC in the published tiles of the main dataset below `--dataset-url`. DC of any power counts, and points whose current is not stated count from 50 kW, because public AC charging ends at about 44 kW. The dataset of Switzerland and Liechtenstein is not under ODbL, so its positions are not used: there, all charging stations in OpenStreetMap count, also those with only AC. Positions closer than 30 m to each other become one.
+- **Server**: as for the Superchargers, but with 100 positions per request.
+- **Safeguards**: nothing is written if a request fails for good, if an answer is incomplete, or if there are more than 30% fewer positions, places, or stations in Switzerland and Liechtenstein than in the previous files. The stations count on their own as well, because they are only about 9% of all positions. Without previous files there must be 25,000 positions, among them 2,300 such stations. `--accept-drop` accepts a drop or unusable previous files.
 
 ## The published state
 
@@ -221,7 +238,7 @@ python -m unittest
 
 ## Licences
 
-Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` is a separate database under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
+Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` and the files below `amenities/` are two separate databases under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
 
 [NOTICE.md](NOTICE.md) lists every source with its credit, licence, links and changes. The notice for Switzerland and Liechtenstein is [docs/NOTICE-sfoe.md](docs/NOTICE-sfoe.md), published as `sfoe/NOTICE.md`. The daily workflow publishes these files and `LICENSE-DATA.md` with the data.
 

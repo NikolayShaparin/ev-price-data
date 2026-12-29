@@ -20,6 +20,12 @@ If you hold rights in one of the sources and see a problem, please [open an issu
 
 `amenities.json` is a separate database, not part of the dataset above. It is made available under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/). It contains data of OpenStreetMap: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Whoever uses it must give this credit.
 
+## Places near other DC chargers (`amenities/`)
+
+The files below `amenities/` are another separate database, also under the [Open Database License (ODbL) 1.0](https://opendatacommons.org/licenses/odbl/1-0/). Their places are data of OpenStreetMap: © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). Whoever uses them must give this credit.
+
+Their positions are those of chargers in the dataset above, whose sources `index.json` and [NOTICE.md](NOTICE.md) list, and in Switzerland and Liechtenstein those of charging stations in OpenStreetMap. They contain no data of the Swiss Federal Office of Energy.
+
 ## Switzerland and Liechtenstein (`sfoe/`)
 
 The files below `sfoe/`, except `sfoe/NOTICE.md`, are a separate dataset and are **not** under ODbL. They contain data of the [Swiss Federal Office of Energy (SFOE), Ladestationen für Elektroautos (ich-tanke-strom.ch)](https://opendata.swiss/de/dataset/ladestationen-fuer-elektroautos), under its [terms of use](https://github.com/SFOE/ichtankestrom_Documentation/blob/main/How%20to%20access%20the%20data.md): open use, the source must be given, and commercial use requires the permission of the owner of the data.
