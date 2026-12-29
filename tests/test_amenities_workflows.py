@@ -144,6 +144,40 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
         [tile] = (target / "amenities" / "10").rglob("*.json")
         return superchargers, json.loads(tile.read_text())["sites"][0]["places"][0]["distance"]
 
+    def test_expressions_of_the_weekly_run(self) -> None:
+        """GitHub takes an unknown name in an expression for an empty text, so a mistake would not show."""
+        workflow = (ROOT / ".github" / "workflows" / "amenities.yml").read_text("utf-8")
+        inputs = workflow.split("    inputs:\n")[1].split("\npermissions:")[0]
+        self.assertEqual(re.findall(r"^      (\w+):$", inputs, re.MULTILINE), ["accept_drop"])
+        self.assertIn("\n    timeout-minutes: 330\n", workflow)
+
+        by_name = steps("amenities.yml")
+        accept_drop = "ACCEPT_DROP: ${{ inputs.accept_drop }}"
+        for name, *lines in (
+            ("Get the previous files", "id: previous"),
+            ("Collect the places", accept_drop, "PREVIOUS: ${{ steps.previous.outputs.file }}"),
+            (
+                "Collect the places near other DC chargers",
+                "id: other",
+                "continue-on-error: true",
+                "timeout-minutes: 240",
+                accept_drop,
+                "PREVIOUS: ${{ steps.previous.outputs.directory }}",
+            ),
+            (
+                "Keep the previous places near other DC chargers",
+                "if: ${{ steps.other.outcome != 'success' && steps.previous.outputs.directory != '' }}",
+                "PREVIOUS: ${{ steps.previous.outputs.directory }}",
+            ),
+            (
+                "Fail if the places near other DC chargers were not collected",
+                "if: ${{ steps.other.outcome != 'success' }}",
+            ),
+        ):
+            for line in lines:
+                with self.subTest(name, line=line):
+                    self.assertIn(line, [text.strip() for text in by_name[name].split("\n")])
+
     def test_weekly_run_publishes_both(self) -> None:
         self.publish(self.files("old", 1))
         self.assertTrue(self.weekly(self.files("new", 2)))

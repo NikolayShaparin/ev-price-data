@@ -81,7 +81,7 @@ jobs:
       - name: Collect the places near other DC chargers
         id: other
         continue-on-error: true
-        timeout-minutes: 285
+        timeout-minutes: 240
         env:
           ACCEPT_DROP: ${{ inputs.accept_drop }}
           PREVIOUS: ${{ steps.previous.outputs.directory }}
