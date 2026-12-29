@@ -1,7 +1,17 @@
+import io
 import json
+import math
+import tempfile
 import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+from urllib.error import HTTPError
+from urllib.request import Request
 
 from ev_price_data import dc_positions
+from ev_price_data.amenities import Position
+from ev_price_data.download import DownloadError
 
 # Also used by the app: the power classes of a site as published, and whether it has DC charging.
 DC_CASES = json.loads("""
@@ -21,12 +31,95 @@ DC_CASES = json.loads("""
 ]
 """)
 
+BASE_URL = "https://pages.invalid/data"
+# Invented positions, in open sea.
+LAT, LON = 40.0, -20.0
+DC, AC = {"kw": 50, "current": "DC", "points": 1}, {"kw": 22, "current": "AC", "points": 1}
+
+
+def north(metres: float) -> float:
+    """The latitude that many metres north of LAT, as it is published."""
+    return round(LAT + metres / (6_371_009 * math.pi / 180), 5)
+
+
+def site(metres: float, *classes: dict[str, Any], operator: str = "Example") -> dict[str, Any]:
+    return {"lat": north(metres), "lon": LON, "country": "DE", "operator": operator, "classes": list(classes or [DC])}
+
+
+def tile(*sites: dict[str, Any]) -> dict[str, Any]:
+    return {"schema": 1, "timeZone": "Europe/Berlin", "tariffs": [], "sites": list(sites)}
+
 
 class DcRuleTest(unittest.TestCase):
     def test_sites_with_dc(self) -> None:
         for case in DC_CASES:
             with self.subTest(case["name"]):
                 self.assertIs(dc_positions.has_dc({"classes": case["classes"]}), case["dc"])
+
+
+class PublishedPositionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.requested: list[str] = []
+
+    def read(self, files: dict[str, Any], base_url: str = BASE_URL) -> list[Position]:
+        """The positions in a dataset with the given files, whose index lists all others."""
+        index = {"schema": 1, "tiles": {path: "0" * 16 for path in files if not path.startswith("sfoe/")}}
+        contents = {f"{BASE_URL}/{path}": content for path, content in ({"index.json": index} | files).items()}
+
+        class Response(io.BytesIO):
+            headers: dict[str, str] = {}
+
+        def urlopen(request: Request, timeout: float) -> Response:
+            self.requested.append(request.full_url.removeprefix(BASE_URL + "/"))
+            if contents.get(request.full_url) is None:
+                raise HTTPError(request.full_url, 404, "missing", {}, io.BytesIO())
+            return Response(json.dumps(contents[request.full_url]).encode())
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch("ev_price_data.download.urlopen", urlopen):
+            return dc_positions.published_positions(base_url, Path(directory))
+
+    def test_sites_with_dc_from_all_tiles(self) -> None:
+        files = {
+            "all/10/1/2.json": tile(site(2000), site(1000, AC)),
+            "all/10/1/1.json": tile(site(0, AC, DC)),
+        }
+        self.assertEqual(self.read(files), [Position(LAT, LON), Position(north(2000), LON)])
+
+    def test_only_the_tiles_of_all_sites_are_read(self) -> None:
+        files = {
+            "all/10/1/1.json": tile(site(0)),
+            "fast/6/0/0.json": tile(site(1000)),
+            "sfoe/index.json": {"schema": 1, "tiles": {"all/10/2/2.json": "0" * 16}},
+            "sfoe/all/10/2/2.json": tile(site(2000)),
+        }
+        self.assertEqual(self.read(files, BASE_URL + "/"), [Position(LAT, LON)])
+        self.assertEqual(self.requested, ["index.json", "all/10/1/1.json"])
+
+    def test_missing_tile(self) -> None:
+        with self.assertRaisesRegex(DownloadError, "status 404"):
+            self.read({"all/10/1/1.json": tile(site(0)), "all/10/1/2.json": None})
+
+    def test_tile_of_another_schema(self) -> None:
+        with self.assertRaisesRegex(ValueError, "all/10/1/1.json: not a file of schema 1"):
+            self.read({"all/10/1/1.json": tile(site(0)) | {"schema": 2}})
+
+
+class MergeTest(unittest.TestCase):
+    def test_positions_closer_than_30_m_are_merged(self) -> None:
+        self.assertEqual(dc_positions.dc_positions([site(0), site(28)]), [Position(LAT, LON)])
+        self.assertEqual(len(dc_positions.dc_positions([site(0), site(32)])), 2)
+
+    def test_operators_at_one_position_share_it(self) -> None:
+        self.assertEqual(dc_positions.dc_positions([site(0), site(0, operator="Other")]), [Position(LAT, LON)])
+
+    def test_result_does_not_depend_on_the_order(self) -> None:
+        sites = [site(0), site(20), site(40)]
+        expected = [Position(LAT, LON), Position(north(40), LON)]
+        self.assertEqual(dc_positions.dc_positions(sites), expected)
+        self.assertEqual(dc_positions.dc_positions(reversed(sites)), expected)
+
+    def test_site_without_dc_does_not_take_the_place_of_another(self) -> None:
+        self.assertEqual(dc_positions.dc_positions([site(0, AC), site(10)]), [Position(north(10), LON)])
 
 
 if __name__ == "__main__":

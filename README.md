@@ -31,6 +31,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `germany`, `germany_export`, `bnetza`, `belgium`, `switzerland`, `italy`, `czechia`), the shared reader of OpenStreetMap, and the outline of Germany |
 | `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `ev_price_data/amenities.py` | Collects the places near Tesla Superchargers |
+| `ev_price_data/dc_positions.py` | Finds the positions of the ad-hoc chargers with DC |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `.github/workflows/status-fr.yml` | Publishes the live status of France |
 | `.github/workflows/amenities.yml` | Collects the places near Tesla Superchargers once a week |

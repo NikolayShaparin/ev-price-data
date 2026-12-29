@@ -102,20 +102,26 @@ def find_positions(elements: Iterable[Mapping[str, Any]]) -> list[Position]:
         tags = _tags(element)
         text = " ".join(str(tags.get(key, "")) for key in _NAME_KEYS).casefold()
         named = "supercharger" in text
-        position = _position(element)
+        position = position_of(element)
         if position is not None and (named or "destination" not in text):
             published = Position(round(position.latitude, 5), round(position.longitude, 5))
             candidates.append((not named, *_identity(element), published))
 
+    kept = merge((position for *_, position in sorted(candidates, key=lambda c: c[:3])), _MERGE_M)
+    return sorted(kept, key=lambda p: (p.latitude, p.longitude))
+
+
+def merge(positions: Iterable[Position], metres: float) -> list[Position]:
+    """Of positions closer than `metres` to one another, the one that comes first."""
     # The kept positions by cell of a grid as wide as the distance, so that every one that is
     # closer is in the same cell or in one next to it.
     near: defaultdict[_Cell, list[_Vector]] = defaultdict(list)
     kept: list[Position] = []
-    for *_, position in sorted(candidates, key=lambda c: c[:3]):
+    for position in positions:
         vector = _vector(position.latitude, position.longitude)
-        x, y, z = (math.floor(value / _MERGE_M) for value in vector)
+        x, y, z = (math.floor(value / metres) for value in vector)
         if any(
-            math.dist(vector, other) < _MERGE_M
+            math.dist(vector, other) < metres
             for dx in (-1, 0, 1)
             for dy in (-1, 0, 1)
             for dz in (-1, 0, 1)
@@ -124,7 +130,7 @@ def find_positions(elements: Iterable[Mapping[str, Any]]) -> list[Position]:
             continue
         near[x, y, z].append(vector)
         kept.append(position)
-    return sorted(kept, key=lambda p: (p.latitude, p.longitude))
+    return kept
 
 
 def places_around(positions: Sequence[Position], elements: Iterable[Mapping[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -135,7 +141,7 @@ def places_around(positions: Sequence[Position], elements: Iterable[Mapping[str,
         defaultdict(list) for _ in positions
     ]
     for element in elements:
-        position = _position(element)
+        position = position_of(element)
         categories = _categories(_tags(element))
         if position is None or not categories:
             continue
@@ -195,7 +201,7 @@ def _identity(element: Mapping[str, Any]) -> tuple[str, int]:
     return str(element.get("type")), number if isinstance(number, int) else 0
 
 
-def _position(element: Mapping[str, Any]) -> Position | None:
+def position_of(element: Mapping[str, Any]) -> Position | None:
     """That of a node, or the centre of a way or relation. None if unusable."""
     holder = element if element.get("type") == "node" else element.get("center")
     if not isinstance(holder, dict):
