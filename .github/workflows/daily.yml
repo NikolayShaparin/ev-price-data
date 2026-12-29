@@ -98,12 +98,37 @@ jobs:
           fi
           echo "::warning::Published without the places near Superchargers: there is no valid amenities.json."
 
+      # Used only if the index is valid and every file that it lists is there with its hash.
+      - name: Get the places near other DC chargers
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          part="$RUNNER_TEMP/dc-amenities-part"
+          mkdir -p "$part"
+          for attempt in 1 2 3; do
+            if timeout 60 git fetch --depth=1 origin refs/heads/amenities; then
+              if git archive FETCH_HEAD amenities | tar -x -C "$part" \
+                  && python -B -m ev_price_data.dc_amenities check "$part/amenities"; then
+                mv "$part" "$RUNNER_TEMP/dc-amenities"
+                exit 0
+              fi
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          echo "::warning::Published without the places near other DC chargers: the branch amenities gave no complete files."
+
       - name: Add the places to the first publication
         continue-on-error: true
         run: |
           file="$RUNNER_TEMP/amenities/amenities.json"
           if [ -f "$file" ]; then
             cp "$file" public-first/amenities.json
+          fi
+          if [ -d "$RUNNER_TEMP/dc-amenities/amenities" ]; then
+            cp -r "$RUNNER_TEMP/dc-amenities/amenities" public-first/amenities
           fi
 
       # They are part of the repository, so a failure here is a mistake and stops the publication.
@@ -187,6 +212,9 @@ jobs:
           file="$RUNNER_TEMP/amenities/amenities.json"
           if [ -f "$file" ]; then
             cp "$file" public/amenities.json
+          fi
+          if [ -d "$RUNNER_TEMP/dc-amenities/amenities" ]; then
+            cp -r "$RUNNER_TEMP/dc-amenities/amenities" public/amenities
           fi
 
       - name: Add the licence files to the full publication

@@ -8,7 +8,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A separate file, `amenities.json`, lists [places near Tesla Superchargers](#places-near-tesla-superchargers) from OpenStreetMap, without prices.
 - The files below `amenities/` list [places near the DC chargers of other operators](#places-near-other-dc-chargers), by map area and also from OpenStreetMap.
 
-**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL), Italy and Czechia (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, the builder and workflow for the live status of France, the collector and weekly workflow for the places near Tesla Superchargers, and the collector for those near other DC chargers exist.
+**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL), Italy and Czechia (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, the builder and workflow for the live status of France, the collectors and weekly workflow for the places near Tesla Superchargers and near other DC chargers exist.
 
 ## Layout
 
@@ -36,7 +36,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/dc_amenities.py` | Collects the places near these positions, and checks the files |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `.github/workflows/status-fr.yml` | Publishes the live status of France |
-| `.github/workflows/amenities.yml` | Collects the places near Tesla Superchargers once a week |
+| `.github/workflows/amenities.yml` | Collects the places near Tesla Superchargers and near other DC chargers once a week |
 | `trigger/` | Starts the three workflows on time from an own server, see [its README](trigger/README.md) |
 | `docs/format.md` | The published files, for authors of clients |
 | `tests/` | Unit tests with hand-written data |
@@ -128,6 +128,10 @@ The positions of the Superchargers and the places come from OpenStreetMap only; 
 ## Places near other DC chargers
 
 The files below `amenities/` hold the places near the DC chargers of other operators, by map area. They are described in [docs/format.md](docs/format.md#places-near-other-dc-chargers-amenities).
+
+`amenities.yml` collects them after those near the Superchargers and stores them on the same branch. If that fails, the new file for the Superchargers is published with the previous files for the other chargers, and the run is marked as failed, so the trigger starts it again the next day. If the collection for the Superchargers fails, nothing is published. `accept_drop` applies to both.
+
+The daily workflow copies the files from the branch into both publications, but only if the index is valid and every file that it lists is there with its hash. Otherwise it gives a warning and publishes the prices without them.
 
 ```sh
 python -B -m ev_price_data.dc_amenities collect --dataset-url URL --output DIRECTORY [--previous DIRECTORY] [--accept-drop] [--user-agent TEXT]

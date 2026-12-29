@@ -1,4 +1,4 @@
-name: Places near Superchargers
+name: Places near chargers
 
 on:
   schedule:
@@ -21,7 +21,7 @@ concurrency:
 jobs:
   update-amenities:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 330
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,7 +35,7 @@ jobs:
         run: python -B -m unittest
 
       # Only a missing branch means that this is the first run. Any failure to read the branch fails the run.
-      - name: Get the previous file
+      - name: Get the previous files
         id: previous
         run: |
           status=0
@@ -45,6 +45,12 @@ jobs:
               git fetch --depth=1 origin refs/heads/amenities
               git show FETCH_HEAD:amenities.json > "$RUNNER_TEMP/previous-amenities.json"
               echo "file=$RUNNER_TEMP/previous-amenities.json" >> "$GITHUB_OUTPUT"
+              # Those for the other DC chargers are missing until their first successful run.
+              if [ -n "$(git ls-tree FETCH_HEAD amenities)" ]; then
+                mkdir -p "$RUNNER_TEMP/previous"
+                git archive FETCH_HEAD amenities | tar -x -C "$RUNNER_TEMP/previous"
+                echo "directory=$RUNNER_TEMP/previous/amenities" >> "$GITHUB_OUTPUT"
+              fi
               ;;
             2)
               echo "There is no branch amenities yet, so this is the first run."
@@ -71,11 +77,42 @@ jobs:
           fi
           python -B -m ev_price_data.amenities "${args[@]}"
 
+      # A failure here must not hold back the new file for the Superchargers. The last step reports it.
+      - name: Collect the places near other DC chargers
+        id: other
+        continue-on-error: true
+        timeout-minutes: 285
+        env:
+          ACCEPT_DROP: ${{ inputs.accept_drop }}
+          PREVIOUS: ${{ steps.previous.outputs.directory }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # The name of the host is in lower case, the path is not changed.
+          owner="${GITHUB_REPOSITORY%%/*}"
+          PAGES_URL="https://${owner,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          args=(--dataset-url "$PAGES_URL" --output out-amenities/amenities)
+          if [ -n "$PREVIOUS" ]; then
+            args+=(--previous "$PREVIOUS")
+          fi
+          if [ "$ACCEPT_DROP" = true ]; then
+            args+=(--accept-drop)
+          fi
+          python -B -m ev_price_data.dc_amenities collect "${args[@]}"
+
+      - name: Keep the previous places near other DC chargers
+        if: ${{ steps.other.outcome != 'success' && steps.previous.outputs.directory != '' }}
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.directory }}
+        run: |
+          rm -rf out-amenities/amenities
+          cp -r "$PREVIOUS" out-amenities/amenities
+
       - name: Publish orphan amenities branch
         run: |
           cat > out-amenities/README.md <<'EOF'
-          # Places near Superchargers (`amenities`)
+          # Places near chargers (`amenities`)
 
+          `amenities.json` is for Superchargers, the directory `amenities` for other DC chargers.
           Generated weekly from OpenStreetMap, © OpenStreetMap contributors, under
           [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
           The format is described in `docs/format.md` of the `main` branch.
@@ -86,5 +123,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add README.md amenities.json
-          git commit -m "Update places near Superchargers"
+          if [ -d amenities ]; then
+            git add amenities
+          fi
+          git commit -m "Update places near chargers"
           git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" HEAD:amenities
+
+      # Last, so that everything else is published first.
+      - name: Fail if the places near other DC chargers were not collected
+        if: ${{ steps.other.outcome != 'success' }}
+        run: |
+          echo "::error::The places near other DC chargers were not collected. Their previous files stay, if there are any."
+          exit 1
