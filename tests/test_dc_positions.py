@@ -63,7 +63,8 @@ class PublishedPositionsTest(unittest.TestCase):
 
     def read(self, files: dict[str, Any], base_url: str = BASE_URL) -> list[Position]:
         """The positions in a dataset with the given files, whose index lists all others."""
-        index = {"schema": 1, "tiles": {path: "0" * 16 for path in files if not path.startswith("sfoe/")}}
+        index = {"schema": 1, "created": "2026-12-28T00:00:00Z"}
+        index["tiles"] = {path: "0" * 16 for path in files if not path.startswith("sfoe/")}
         contents = {f"{BASE_URL}/{path}": content for path, content in ({"index.json": index} | files).items()}
 
         class Response(io.BytesIO):

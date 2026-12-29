@@ -5,6 +5,8 @@ dataset has other terms, they are those of all charging stations in OpenStreetMa
 """
 
 import json
+import logging
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -22,6 +24,7 @@ _TILES = "all/10/"
 # The files are small and come from a host for static files.
 _DOWNLOADS_AT_ONCE = 8
 _MAPPED_COUNTRIES = ("CH", "LI")
+_LOG = logging.getLogger("ev_price_data.dc_positions")
 
 
 def has_dc(site: Mapping[str, Any]) -> bool:
@@ -43,13 +46,20 @@ def published_positions(base_url: str, directory: Path) -> list[Position]:
     The dataset in `sfoe/` has an index of its own and is not read. `directory` takes the downloaded
     files. Raises DownloadError or ValueError if a file cannot be had or used.
     """
+    started = time.monotonic()
     base_url = base_url.rstrip("/")
     index = _read(base_url, "index.json", directory)
     paths = [path for path in index["tiles"] if path.startswith(_TILES)]
     # A tile may be newer or older than the index if the dataset is just being published.
     with ThreadPoolExecutor(_DOWNLOADS_AT_ONCE) as pool:
         tiles = list(pool.map(lambda path: _read(base_url, path, directory), paths))
-    return dc_positions(site for tile in tiles for site in tile["sites"])
+    sites = [site for tile in tiles for site in tile["sites"]]
+    positions = dc_positions(sites)
+    _LOG.info(
+        "%d tiles of %s with %d sites read, %d positions with DC, %.0f s",
+        len(tiles), index["created"], len(sites), len(positions), time.monotonic() - started,
+    )  # fmt: skip
+    return positions
 
 
 def dc_positions(sites: Iterable[Mapping[str, Any]]) -> list[Position]:
@@ -75,6 +85,11 @@ def mapped_stations(elements: Sequence[Mapping[str, Any]]) -> list[Position]:
     return _merged(Position(round(p.latitude, 5), round(p.longitude, 5)) for p in positions if p is not None)
 
 
+def combine(published: Iterable[Position], stations: Iterable[Position]) -> list[Position]:
+    """All positions, sorted. At the border, a station closer than 30 m to a published position is left out."""
+    return sorted(merge([*published, *stations], _MERGE_M), key=lambda p: (p.latitude, p.longitude))
+
+
 def _merged(positions: Iterable[Position]) -> list[Position]:
     """One of each group that is closer than 30 m, sorted by latitude and longitude, whatever the order given."""
     return merge(sorted(set(positions), key=lambda p: (p.latitude, p.longitude)), _MERGE_M)
@@ -83,7 +98,7 @@ def _merged(positions: Iterable[Position]) -> list[Position]:
 def _read(base_url: str, path: str, directory: Path) -> dict[str, Any]:
     target = directory / path
     target.parent.mkdir(parents=True, exist_ok=True)
-    download(f"{base_url}/{path}", target, compressed=True)
+    download(f"{base_url}/{path}", target, compressed=True, log_level=logging.DEBUG)
     document = json.loads(target.read_bytes())
     if not isinstance(document, dict) or document.get("schema") != SCHEMA:
         raise ValueError(f"{path}: not a file of schema {SCHEMA}")

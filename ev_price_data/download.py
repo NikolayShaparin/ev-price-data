@@ -51,11 +51,13 @@ def download(
     attempts: int = ATTEMPTS,
     sleep: Callable[[float], None] = time.sleep,
     compressed: bool = False,
+    log_level: int = logging.INFO,
 ) -> Message:
     """Writes the content of `url` to `target`, which is replaced only by a complete file.
 
     Returns the headers of the response. With `data`, a form in URL encoding, the request is a POST.
     With `compressed`, the server is asked for gzip; `target` gets the unpacked content either way.
+    `log_level` is that of the line about a complete download.
 
     The request is repeated after 429, server errors and broken connections, up to
     `attempts` requests in total. If the server asks for
@@ -86,7 +88,7 @@ def download(
                 part.replace(target)
                 megabytes = target.stat().st_size / 1e6
                 transferred = f" ({received / 1e6:.2f} MB transferred)" if compressed else ""
-                _LOG.info("%s: %.2f MB%s in %.1f s", name, megabytes, transferred, time.monotonic() - started)
+                _LOG.log(log_level, "%s: %.2f MB%s in %.1f s", name, megabytes, transferred, time.monotonic() - started)
                 return headers
             if pause is None:
                 pause = 5 * 2 ** (attempt - 1)

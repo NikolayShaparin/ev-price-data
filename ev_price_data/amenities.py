@@ -51,6 +51,12 @@ _PLACE_FILTERS = (
     '["toilets"="yes"]',
 )
 _EARTH_RADIUS_M = 6_371_009
+# The fields about the licence in the published files.
+LICENCE_FIELDS = {
+    "licence": "ODbL-1.0",
+    "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+    "attribution": "© OpenStreetMap contributors",
+}
 _LOG = logging.getLogger("ev_price_data.amenities")
 
 type _Vector = tuple[float, float, float]
@@ -221,12 +227,13 @@ def _vector(latitude: float, longitude: float) -> _Vector:
     return from_axis * math.cos(longitude), from_axis * math.sin(longitude), _EARTH_RADIUS_M * math.sin(latitude)
 
 
-class _Server:
+class Server:
     """Asks the Overpass server, one request at a time, with pauses."""
 
-    def __init__(self, directory: Path, sleep: Callable[[float], None]) -> None:
+    def __init__(self, directory: Path, sleep: Callable[[float], None], user_agent: str = USER_AGENT) -> None:
         self._target = directory / "answer.json"
         self._sleep = sleep
+        self._user_agent = user_agent
         self._asked = False
 
     def ask(self, query: str) -> list[dict[str, Any]]:
@@ -238,7 +245,7 @@ class _Server:
         for attempt in range(1, _ATTEMPTS + 1):
             requested = None
             try:
-                download(SERVER_URL, self._target, data=form, user_agent=USER_AGENT, attempts=1, sleep=self._sleep)
+                download(SERVER_URL, self._target, data=form, user_agent=self._user_agent, attempts=1, sleep=self._sleep)
                 return _elements(self._target)
             except DownloadError as error:
                 if error.status is not None and error.status != 429 and error.status < 500:
@@ -252,9 +259,28 @@ class _Server:
             if attempt == _ATTEMPTS:
                 break
             pause = max(_RETRY_PAUSE * 2 ** (attempt - 1), requested or 0)
-            _LOG.info("attempt %d of %d failed, retry in %.0f s: %s", attempt, _ATTEMPTS, pause, _one_line(problem))
+            _LOG.info("attempt %d of %d failed, retry in %.0f s: %s", attempt, _ATTEMPTS, pause, one_line(problem))
             self._sleep(pause)
         raise DownloadError(f"{SERVER_URL}: given up after {_ATTEMPTS} attempts: {problem}") from problem
+
+
+def collect(server: Server, positions: Sequence[Position], batch_size: int) -> list[dict[str, Any]]:
+    """The published site with its places for each position, with one request per batch. Raises DownloadError."""
+    sites: list[dict[str, Any]] = []
+    batches = math.ceil(len(positions) / batch_size)
+    for number in range(1, batches + 1):
+        batch = positions[(number - 1) * batch_size : number * batch_size]
+        started = time.monotonic()
+        found = places_around(batch, server.ask(places_query(batch)))
+        sites += [{"lat": p.latitude, "lon": p.longitude, "places": places} for p, places in zip(batch, found)]
+        count = sum(map(len, found))
+        _LOG.info("batch %d of %d, %d places, %.1f s", number, batches, count, time.monotonic() - started)
+    return sites
+
+
+def count_places(sites: Iterable[Mapping[str, Any]]) -> Counter[str]:
+    """The number of places of each category."""
+    return Counter(place["category"] for site in sites for place in site["places"])
 
 
 def _elements(path: Path) -> list[dict[str, Any]]:
@@ -272,7 +298,7 @@ def _elements(path: Path) -> list[dict[str, Any]]:
     return elements
 
 
-def _one_line(problem: object) -> str:
+def one_line(problem: object) -> str:
     return " ".join(str(problem).split())
 
 
@@ -290,7 +316,7 @@ def _previous_counts(path: Path) -> tuple[int, int]:
         raise AmenitiesError(f"the previous file {path} cannot be used: {error}") from error
 
 
-def _check_drop(what: str, count: int, before: int) -> None:
+def check_drop(what: str, count: int, before: int) -> None:
     """Refuses a number that is more than 30% below the one before."""
     if count * 10 < before * 7:
         raise AmenitiesError(f"only {count} {what}, {before} before, a drop of more than 30%")
@@ -322,10 +348,10 @@ def run(
         except AmenitiesError as error:
             if not accept_drop:
                 raise
-            _LOG.info("%s", _one_line(error))
+            _LOG.info("%s", one_line(error))
 
     with tempfile.TemporaryDirectory() as directory:
-        server = _Server(Path(directory), sleep)
+        server = Server(Path(directory), sleep)
         positions = find_positions(server.ask(positions_query()))
         # Checked before the places are asked for, to spare the server.
         if before is None:
@@ -334,29 +360,19 @@ def run(
         elif not positions:
             raise AmenitiesError("no positions")
         elif not accept_drop:
-            _check_drop("positions", len(positions), before[0])
+            check_drop("positions", len(positions), before[0])
 
-        sites: list[dict[str, Any]] = []
-        batches = math.ceil(len(positions) / _BATCH)
-        for number in range(1, batches + 1):
-            batch = positions[(number - 1) * _BATCH : number * _BATCH]
-            batch_started = time.monotonic()
-            found = places_around(batch, server.ask(places_query(batch)))
-            sites += [{"lat": p.latitude, "lon": p.longitude, "places": places} for p, places in zip(batch, found)]
-            count = sum(map(len, found))
-            _LOG.info("batch %d of %d, %d places, %.1f s", number, batches, count, time.monotonic() - batch_started)
+        sites = collect(server, positions, _BATCH)
 
-    per_category = Counter(place["category"] for site in sites for place in site["places"])
+    per_category = count_places(sites)
     total = per_category.total()
     if before is not None and not accept_drop:
-        _check_drop("places", total, before[1])
+        check_drop("places", total, before[1])
 
     content = {
         "schema": SCHEMA,
         "created": created,
-        "licence": "ODbL-1.0",
-        "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
-        "attribution": "© OpenStreetMap contributors",
+        **LICENCE_FIELDS,
         "sites": sites,
     }
     data = (json.dumps(content, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
@@ -385,16 +401,20 @@ def main(
     parser.add_argument("--previous", type=Path, default=None, help="The file of the previous run.")
     parser.add_argument("--accept-drop", action="store_true", help="Accept a drop of more than 30%%.")
     args = parser.parse_args(argv)
+    return run_logged(lambda: run(args.output, args.previous, args.accept_drop, sleep=sleep, clock=clock))
 
+
+def run_logged(action: Callable[[], None]) -> int:
+    """Runs the action with its log on the standard error. Returns the exit code, 1 with a message if it fails."""
     package_log = logging.getLogger("ev_price_data")
     level = package_log.level
     handler = logging.StreamHandler()
     package_log.setLevel(logging.INFO)
     package_log.addHandler(handler)
     try:
-        run(args.output, args.previous, args.accept_drop, sleep=sleep, clock=clock)
+        action()
     except (AmenitiesError, DownloadError, OSError, ValueError) as error:
-        message = f"Nothing written: {_one_line(error)}"
+        message = f"Nothing written: {one_line(error)}"
         print(message, file=sys.stderr)
         if os.environ.get("GITHUB_ACTIONS"):
             # Shown with the run.
