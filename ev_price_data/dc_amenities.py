@@ -87,6 +87,9 @@ def run(
 
     with tempfile.TemporaryDirectory() as directory:
         published = published_positions(dataset_url, Path(directory))
+        # Never accepted, because the files would then be about Switzerland and Liechtenstein only.
+        if not published:
+            raise AmenitiesError("no site with DC in the dataset")
         server = Server(Path(directory), sleep, user_agent)
         stations = mapped_stations(server.ask(mapped_stations_query()))
         positions = combine(published, stations)

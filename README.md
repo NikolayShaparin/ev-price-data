@@ -142,7 +142,7 @@ python -B -m ev_price_data.dc_amenities check DIRECTORY
 
 - **Positions**: those of the sites with DC in the published tiles of the main dataset below `--dataset-url`. DC of any power counts, and points whose current is not stated count from 50 kW, because public AC charging ends at about 44 kW. The dataset of Switzerland and Liechtenstein is not under ODbL, so its positions are not used: there, all charging stations in OpenStreetMap count, also those with only AC. Positions closer than 30 m to each other become one.
 - **Server**: as for the Superchargers, but with 100 positions per request.
-- **Safeguards**: nothing is written if a request fails for good, if an answer is incomplete, or if there are more than 30% fewer positions, places, or stations in Switzerland and Liechtenstein than in the previous files. The stations count on their own as well, because they are only about 9% of all positions. Without previous files there must be 25,000 positions, among them 2,300 such stations. `--accept-drop` accepts a drop or unusable previous files.
+- **Safeguards**: nothing is written if a request fails for good, if an answer is incomplete, or if there are more than 30% fewer positions, places, or stations in Switzerland and Liechtenstein than in the previous files. The stations count on their own as well, because they are only about 9% of all positions. Without previous files there must be 25,000 positions, among them 2,300 such stations. `--accept-drop` accepts a drop or unusable previous files, but never a dataset without any DC charger.
 
 ## The published state
 

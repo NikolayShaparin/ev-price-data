@@ -168,6 +168,13 @@ class DcAmenitiesTest(unittest.TestCase):
         index = self.run_with(Web(1, stations(2), answer()), self.previous(100, 100, 100), accept_drop=True)
         self.assertEqual((index["sites"], index["places"], index["mappedStations"]), (3, 0, 2))
 
+    def test_dataset_without_dc_is_never_accepted(self) -> None:
+        web = Web(1)
+        for site in web.files[f"{DATASET}/all/10/1/1.json"]["sites"]:
+            site["classes"] = [{"kw": 22, "current": "AC", "points": 1}]
+        self.assert_fails(web, "no site with DC", self.previous(100), accept_drop=True)
+        self.assertEqual(web.requests, [])
+
     def test_no_station_is_never_accepted(self) -> None:
         self.assert_fails(Web(1, answer(count(0), count(0))), "Stations in CH, LI", self.previous(), accept_drop=True)
 
