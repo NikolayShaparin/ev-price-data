@@ -8,8 +8,8 @@ import json
 import math
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from itertools import pairwise
 from pathlib import Path
@@ -66,6 +66,10 @@ VAT_READINGS: dict[str, Reading] = {
 }
 """Operators, by party, whose amounts are not read as OCPI defines them, with the reason.
 `UNSTATED` makes their prices unknown."""
+_END_DATE_INCLUDED = {"NUO"}
+"""Operators, by party, whose `end_date` is the last day with the price. OCPI defines it as the first day without it.
+Vattenfall InCharge states whole quarters, such as 2026-07-01 to 2026-09-30, and one period from 2025-10-03 to
+2025-10-03."""
 _UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
 """Makes the price of a point unknown, whatever other tariffs it has."""
 
@@ -276,7 +280,7 @@ def _tariff(raw: Mapping[str, Any]) -> _Tariff:
     elements = [e for e in raw["elements"] if not ocpi.is_reservation(ocpi.restrictions_of(e))]
     prices = [price for element in elements for price in element["price_components"]]
     components = [
-        _component(price, ocpi.conditions(ocpi.restrictions_of(element)), VAT_READINGS.get(raw.get("party_id")))
+        _component(price, _conditions(element, raw.get("party_id")), VAT_READINGS.get(raw.get("party_id")))
         for element in elements
         for price in element["price_components"]
     ]
@@ -296,6 +300,13 @@ def _tariff(raw: Mapping[str, Any]) -> _Tariff:
         unsupported=frozenset(unsupported),
     )
     return _Tariff(tariff, _moment(raw.get("last_updated")))
+
+
+def _conditions(element: Mapping[str, Any], party: Any) -> Conditions:
+    result = ocpi.conditions(ocpi.restrictions_of(element))
+    if party in _END_DATE_INCLUDED and result.valid_until is not None and result.valid_until < date.max:
+        return replace(result, valid_until=result.valid_until + timedelta(days=1))
+    return result
 
 
 def _has_dated_and_undated_energy(elements: Iterable[Mapping[str, Any]]) -> bool:

@@ -444,6 +444,28 @@ class TariffTest(NetherlandsTest):
             ),
         )
 
+    def test_end_date_of_vattenfall_is_the_last_day(self):
+        """Others follow OCPI, where the end date is the first day without the price."""
+        priced = element(energy(), start_date="2026-10-01", end_date="2026-12-31")
+        one_day = element(energy(), start_date="2025-10-03", end_date="2025-10-03")
+        for party, end, end_of_one_day in (
+            ("NUO", date(2027, 1, 1), date(2025, 10, 4)),
+            ("QPA", date(2026, 12, 31), date(2025, 10, 3)),
+        ):
+            with self.subTest(party):
+                fields = {"party_id": party}
+                [first, second] = self.point(tariff(priced, one_day, **fields), **fields).tariffs[0].components
+                self.assertEqual((date(2026, 10, 1), end), (first.conditions.valid_from, first.conditions.valid_until))
+                self.assertEqual(end_of_one_day, second.conditions.valid_until)
+
+    def test_vattenfall_without_end_date(self):
+        fields = {"party_id": "NUO"}
+        [component] = self.point(tariff(element(energy(), start_date="2026-10-01"), **fields), **fields).tariffs[0].components
+        self.assertEqual(Conditions(valid_from=date(2026, 10, 1)), component.conditions)
+        last = tariff(element(energy(), end_date="9999-12-31"), **fields)
+        [component] = self.point(last, **fields).tariffs[0].components
+        self.assertEqual(date.max, component.conditions.valid_until)
+
     def test_no_restriction(self):
         self.assertEqual(Conditions(), self.conditions())
         self.assertEqual(Conditions(), self.conditions(min_kwh=None))
