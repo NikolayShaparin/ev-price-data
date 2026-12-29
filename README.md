@@ -199,6 +199,7 @@ Where a source leaves something open, a table states how it is read, with the re
 | `EXCLUDED_SUB_SOURCES` in `vat.py` | Which data providers' prices are not used at all |
 | `VAT_READINGS` in `sources/netherlands.py` | Which Dutch operators' amounts are not read as OCPI defines them |
 | `VAT_READINGS` in `sources/switzerland.py` | Which Swiss operators' amounts are not read as `tax_included` says |
+| `_END_DATE_INCLUDED` in `sources/netherlands.py` | Which Dutch operators mean the last day of a price by its end date, not the first day without it: Vattenfall InCharge (`NUO`) |
 | `APPROXIMATE_PRICES` in `prices.py` | Whose prices are published as approximate: Vattenfall InCharge (`NL*NUO`, price of its charging card) and E-Flux by Road (`NL*EFL`, probably with a roaming surcharge) |
 | `_EBORN_...` in `sources/france.py` | How the prices of eborn (`FREBN`) are corrected: 0.371 EUR/kWh is published as 0.433 up to 25 kW and is unknown above, 0.504 as 0.573 (in a tariff updated from 2027-01-01 on, both are unknown), and every paid price gets the minimum of 0.50 EUR per session that the source lacks. A price from a tariff last updated before 2027-01-01 is unknown from that day, because eborn changes its prices every January |
 | `_PLENITUDE` in `sources/france.py` | That all prices of Plenitude On The Road (`FRPLN`) are unknown, because the source lacks its parking fee and its higher price after 60 minutes |
