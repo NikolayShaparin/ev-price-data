@@ -1,16 +1,18 @@
 """The positions of ad-hoc chargers with DC, around which places are collected.
 
-They come from the published tiles of the main dataset.
+They come from the published tiles of the main dataset. For Switzerland and Liechtenstein, whose
+dataset has other terms, they are those of all charging stations in OpenStreetMap instead.
 """
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from .amenities import Position, merge
+from .amenities import Position, merge, position_of
 from .download import download
+from .sources.openstreetmap import area_query
 from .tiles import SCHEMA
 
 # Public AC charging ends at about 44 kW, so a point of this power has DC even if its current is not stated.
@@ -19,6 +21,7 @@ _MERGE_M = 30
 _TILES = "all/10/"
 # The files are small and come from a host for static files.
 _DOWNLOADS_AT_ONCE = 8
+_MAPPED_COUNTRIES = ("CH", "LI")
 
 
 def has_dc(site: Mapping[str, Any]) -> bool:
@@ -52,6 +55,24 @@ def published_positions(base_url: str, directory: Path) -> list[Position]:
 def dc_positions(sites: Iterable[Mapping[str, Any]]) -> list[Position]:
     """The merged positions of the published sites that have DC."""
     return _merged(Position(site["lat"], site["lon"]) for site in sites if has_dc(site))
+
+
+def mapped_stations_query() -> str:
+    """The query for all charging stations in Switzerland and Liechtenstein."""
+    return area_query(_MAPPED_COUNTRIES)
+
+
+def mapped_stations(elements: Sequence[Mapping[str, Any]]) -> list[Position]:
+    """The merged positions of the stations in the answer to that query.
+
+    Stations with only AC are included: a position that no charger matches does no harm. Raises
+    ValueError if a country has no station, for example because its outline is broken at the moment.
+    """
+    totals = [int(element["tags"]["total"]) for element in elements if element.get("type") == "count"]
+    if len(totals) != len(_MAPPED_COUNTRIES) or 0 in totals:
+        raise ValueError(f"Stations in {', '.join(_MAPPED_COUNTRIES)}: {totals}")
+    positions = (position_of(element) for element in elements)
+    return _merged(Position(round(p.latitude, 5), round(p.longitude, 5)) for p in positions if p is not None)
 
 
 def _merged(positions: Iterable[Position]) -> list[Position]:

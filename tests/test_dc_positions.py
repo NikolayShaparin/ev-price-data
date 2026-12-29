@@ -122,5 +122,40 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(dc_positions.dc_positions([site(0, AC), site(10)]), [Position(north(10), LON)])
 
 
+class MappedStationsTest(unittest.TestCase):
+    @staticmethod
+    def count(total: int) -> dict[str, Any]:
+        return {"type": "count", "id": 0, "tags": {"total": str(total)}}
+
+    @staticmethod
+    def station(number: int, metres: float, **tags: str) -> dict[str, Any]:
+        tags = {"amenity": "charging_station"} | tags
+        return {"type": "node", "id": number, "lat": LAT + metres / 111_195, "lon": LON, "tags": tags}
+
+    def test_query(self) -> None:
+        query = dc_positions.mapped_stations_query()
+        self.assertEqual(query.count('nwr["amenity"="charging_station"](area);'), 2)
+        for country in ("CH", "LI"):
+            self.assertIn(f'area["ISO3166-1"="{country}"]', query)
+
+    def test_stations_of_both_countries_are_merged(self) -> None:
+        way = {"type": "way", "id": 1, "center": {"lat": LAT, "lon": LON}, "tags": {"amenity": "charging_station"}}
+        elements = [self.station(1, 1000), self.station(2, 1020), self.count(2), way, self.count(1)]
+        self.assertEqual(dc_positions.mapped_stations(elements), [Position(LAT, LON), Position(north(1000), LON)])
+
+    def test_stations_with_only_ac_are_included(self) -> None:
+        elements = [self.station(1, 0, **{"socket:type2": "2"}), self.count(1), self.station(2, 500), self.count(1)]
+        self.assertEqual(len(dc_positions.mapped_stations(elements)), 2)
+
+    def test_country_without_stations(self) -> None:
+        for elements in (
+            [self.count(0), self.station(1, 0), self.count(1)],
+            [self.station(1, 0), self.count(1), self.count(0)],
+            [self.station(1, 0), self.count(1)],
+        ):
+            with self.subTest(len(elements)), self.assertRaisesRegex(ValueError, "Stations in CH, LI"):
+                dc_positions.mapped_stations(elements)
+
+
 if __name__ == "__main__":
     unittest.main()
