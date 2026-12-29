@@ -9,6 +9,7 @@ The dataset is a set of static JSON files (UTF-8, no byte order mark) below one 
 | `fast/6/<x>/<y>.json` | The sites in this map tile that have at least one class of 50 kW or more **with a tariff** |
 | `sfoe/index.json`, `sfoe/all/…`, `sfoe/fast/…` | Switzerland and Liechtenstein, as a separate dataset of the same format |
 | `amenities.json` | [Places near Tesla Superchargers](#places-near-tesla-superchargers-amenitiesjson), as a separate database with its own format. It can be missing |
+| `amenities/index.json`, `amenities/10/<x>/<y>.json` | [Places near other DC chargers](#places-near-other-dc-chargers-amenities) by map area, as a separate database with its own format. They can be missing |
 | `LICENSE-DATA.md`, `NOTICE.md`, `sfoe/NOTICE.md` | Licences of the files, and the sources with their credits and changes |
 
 The dataset is under ODbL 1.0, but records of sources listed as CC BY 4.0 stay under that licence. The dataset below `sfoe/` is **not** under ODbL: its `index.json` states the terms of the Swiss Federal Office of Energy, which require the source to be given and permission for commercial use. It can be missing, for example while its source fails; clients then show the rest.
@@ -38,7 +39,7 @@ y = floor(n * (1 - asinh(tan(lat)) / pi) / 2)
 - **Times of day** are minutes since local midnight at the site, 0 to 1440.
 - **Moments** are UTC, written as `2026-12-25T03:10:00Z`.
 - **Countries** are ISO 3166-1 alpha-2 codes, **currencies** ISO 4217 codes, **time zones** IANA names.
-- The order of `tariffs`, of `classes` and of the `places` in `amenities.json` has a meaning, which is given below. The order of all other lists has none.
+- The order of `tariffs`, of `classes` and of the `places` near chargers has a meaning, which is given below. The order of all other lists has none.
 
 ## Tile file
 
@@ -430,9 +431,92 @@ An invented file. The published file can differ in its line breaks and indentati
 - The file can be missing.
 - Show the credit of `attribution`.
 
+## Places near other DC chargers (`amenities/`)
+
+Places near the DC chargers of other operators than Tesla, in files by map area, renewed weekly. It is a separate database under ODbL 1.0 with places from OpenStreetMap only. The `index.json` of the prices does not list it, and it is independent of `amenities.json`.
+
+| Path | Content |
+|---|---|
+| `amenities/index.json` | Existing tiles with their hashes, time, licence and credit |
+| `amenities/10/<x>/<y>.json` | Every site in this map tile, with `x` and `y` as for the [tiles](#tiles) of `all/10` |
+
+A site is one position, whatever the number of operators there. The positions are:
+
+- in the countries of the main dataset, those of its sites with DC charging, i.e. with at least one power class whose `current` is `DC`, or whose `current` is absent and whose `kw` is 50 or more
+- in Switzerland and Liechtenstein, those of all charging stations in OpenStreetMap, also those with only AC. No data of `sfoe/` is used
+
+Of positions closer than 30 m to each other one is kept, so a charger can be a little away from its site here.
+
+### Index
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `schema` | integer | Version of the format of the files below `amenities/`, independent of that of the dataset and of `amenities.json` | Never |
+| `created` | string | Moment at which the files were created | Never |
+| `licence` | string | SPDX identifier of the licence | Never |
+| `licenceUrl` | string | Text of that licence | Never |
+| `attribution` | string | Credit that must be shown | Never |
+| `sites` | integer | Number of sites in all tiles together | Never |
+| `places` | integer | Number of places in all tiles together | Never |
+| `mappedStations` | integer | Number of positions that were found in Switzerland and Liechtenstein. For the next run, not for clients | Never |
+| `tiles` | object | Path of each existing tile file, relative to `amenities/`, and the hash of its content, made as in the [index of the dataset](#indexjson) | Never |
+
+An area without an entry in `tiles` has no site, and its file does not exist.
+
+### Tile
+
+| Field | Type | Meaning | If absent |
+|---|---|---|---|
+| `schema` | integer | The same as in the index | Never |
+| `sites` | list of sites | At least one. Each has the fields of a [site in `amenities.json`](#site-1), and its places have the same categories, limits and order | Never |
+
+### Example by map area
+
+An invented `amenities/index.json`, and below it its only tile, `amenities/10/544/355.json`. The published files contain no line breaks or indentation.
+
+```json
+{
+  "schema": 1,
+  "created": "2026-12-28T03:10:00Z",
+  "licence": "ODbL-1.0",
+  "licenceUrl": "https://opendatacommons.org/licenses/odbl/1-0/",
+  "attribution": "© OpenStreetMap contributors",
+  "sites": 2,
+  "places": 2,
+  "mappedStations": 0,
+  "tiles": {
+    "10/544/355.json": "41e0e14d57c76c26"
+  }
+}
+```
+
+```json
+{
+  "schema": 1,
+  "sites": [
+    {
+      "lat": 48.1351,
+      "lon": 11.582,
+      "places": [
+        {"category": "food", "name": "Example", "distance": 120, "hours": "Mo-Fr 08:00-18:00"},
+        {"category": "toilets", "distance": 45, "access": "customers"}
+      ]
+    },
+    {"lat": 48.14012, "lon": 11.55811, "places": []}
+  ]
+}
+```
+
+### Reading by map area
+
+- The rules for [`amenities.json`](#reading) apply to these files as well. If the index is missing or unreadable, there are no such places.
+- For a charger, use the nearest site within 50 m, in Switzerland and Liechtenstein within 100 m. It can be in a neighbouring tile.
+- If there is none, nothing is known about the surroundings, for example because the charger is new. That is different from a site with empty `places`, near which nothing is mapped.
+- A tile can be newer or older than the index just after a publication. If its hash differs from the index, it can be used, but the index should be loaded again.
+
 ## Rules for clients
 
-These rules are for the dataset. Those for `amenities.json` are [above](#reading).
+These rules are for the dataset. Those for the places near chargers are above, [for `amenities.json`](#reading) and [for `amenities/`](#reading-by-map-area).
 
 **Reading**
 
