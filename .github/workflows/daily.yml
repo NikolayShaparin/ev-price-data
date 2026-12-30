@@ -32,10 +32,10 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url || steps.first_deployment.outputs.page_url }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -140,14 +140,14 @@ jobs:
           fi
 
       - name: Upload the first Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           name: github-pages-first
           path: public-first
 
       - name: Deploy the first publication to GitHub Pages
         id: first_deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
         with:
           artifact_name: github-pages-first
 
@@ -227,7 +227,7 @@ jobs:
 
       - name: Upload Pages artifact
         if: ${{ steps.first_build.outputs.kept_sources != '' }}
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           name: github-pages-full
           path: public
@@ -235,7 +235,7 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         if: ${{ steps.first_build.outputs.kept_sources != '' }}
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
         with:
           artifact_name: github-pages-full
 
