@@ -99,6 +99,12 @@ _ASSIGNED_SUB_SOURCE = "datex2_e_clearing_net"
 """OCPDB lists all prices of a station at each of its points here, and drops which one the feed assigns to the point."""
 _ASSIGNMENT_TOLERANCE = Decimal("0.001")
 """In EUR/kWh. The export rounds to four decimal places."""
+_SWM_PREFIX, _SWM_LOOKUP_PREFIX = "DELISE", "CO"
+"""SWM only: OCPDB has the ID `DELISECO1` where the export has `CO_1`. As such a short ID could also be that of another
+charger, the entry must agree in current, power and position."""
+_SWM_POWER_TOLERANCE_KW = 2
+_SWM_RADIUS_M = 100
+_METRES_PER_DEGREE = 111_195
 _SURCHARGED_E_CLEARING_PREFIXES = ("DEGFX", "DEMBL", "DEMBT", "DEVIA")
 """EVSE ID prefixes where datex2_e_clearing_net is 0.02 EUR/kWh net above datex2_ecomovement.
 
@@ -538,18 +544,16 @@ def with_assigned_tariffs(
     stays as OCPDB states it, with all its fees. Without a match all tariffs stay, so `price_of` finds no price if they
     contradict each other. So it does if several match and have different fees.
     """
-    assigned: dict[str, set[Decimal | None]] = {}
+    entries: dict[str, list[ChargingPoint]] = defaultdict(list)
     for entry in lookup:
         if entry.matching_id is not None:
-            amounts = {None} if any(t.unsupported for t in entry.tariffs) else _energy_amounts(entry)
-            assigned.setdefault(entry.matching_id, set()).update(amounts)
+            entries[entry.matching_id].append(entry)
     for point in points:
         competing = _competing_tariffs(point, now)
         if len(competing) < 2:
             yield point
             continue
-        amounts = assigned.get(point.matching_id or "", set())
-        price = next(iter(amounts)) if len(amounts) == 1 else None
+        price = _assigned_price(point, entries)
         matching = [] if price is None else [t for t in competing if _has_energy_price(point, t, price)]
         if price is None:
             problems["point: several tariffs, no assigned price known"] += 1
@@ -582,6 +586,32 @@ def _competing_tariffs(point: ChargingPoint, now: datetime) -> list[RawTariff]:
     ]
     # As in `price_of`, one that is marked as ad hoc goes before one without a mark.
     return [t for t in valid if t.use is TariffUse.AD_HOC] or [t for t in valid if t.use is TariffUse.UNSTATED]
+
+
+def _assigned_price(point: ChargingPoint, entries: Mapping[str, Sequence[ChargingPoint]]) -> Decimal | None:
+    """The only price per kWh of the entries for this point, None if there is none or more than one."""
+    evse_id = point.matching_id or ""
+    found = entries.get(evse_id, ())
+    if not found and evse_id.startswith(_SWM_PREFIX + _SWM_LOOKUP_PREFIX):
+        found = [e for e in entries.get(evse_id.removeprefix(_SWM_PREFIX), ()) if _is_same_charger(point, e)]
+        if len(found) != 1:
+            return None
+    if any(t.unsupported for entry in found for t in entry.tariffs):
+        return None
+    amounts = {amount for entry in found for amount in _energy_amounts(entry)}
+    return next(iter(amounts)) if len(amounts) == 1 else None
+
+
+def _is_same_charger(point: ChargingPoint, entry: ChargingPoint) -> bool:
+    if point.current is None or point.power_kw is None or entry.power_kw is None:
+        return False
+    north = (point.latitude - entry.latitude) * _METRES_PER_DEGREE
+    east = (point.longitude - entry.longitude) * _METRES_PER_DEGREE * math.cos(math.radians(point.latitude))
+    return (
+        point.current is entry.current
+        and abs(point.power_kw - entry.power_kw) <= _SWM_POWER_TOLERANCE_KW
+        and math.hypot(north, east) <= _SWM_RADIUS_M
+    )
 
 
 def _has_energy_price(point: ChargingPoint, tariff: RawTariff, price: Decimal) -> bool:

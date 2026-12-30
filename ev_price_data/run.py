@@ -146,6 +146,7 @@ _ASSIGNED = (
     " Where several prices are listed for a charging point, the one that applies was chosen with the same provider's"
     " data (CC0-1.0) in the jeroentrappers/charging export (https://charging.appmire.be, ODbL-1.0,"
     " © the respective charge point operators), which gets it from the German access point Mobilithek."
+    " A blocking fee can be missing."
 )
 _BNETZA_CHANGES = (
     "Converted to another format and combined with other sources. Prices are not included; Tesla sites and"

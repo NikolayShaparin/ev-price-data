@@ -1331,6 +1331,7 @@ class GermanSourcesTest(_BuildTest):
                 self.assertNotIn("Belgian", export.changes)
         self.assertIn("© the respective charge point operators", direct.changes)
         self.assertIn("MobiData BW OCPDB", direct.changes)
+        self.assertIn("A blocking fee can be missing.", direct.changes)
         register = SOURCE_DESCRIPTIONS["bnetza"]
         self.assertEqual(("Bundesnetzagentur.de", "CC-BY-4.0"), (register.credit, register.licence.name))
         self.assertIn(run.bnetza.PAGE_URL, register.changes)

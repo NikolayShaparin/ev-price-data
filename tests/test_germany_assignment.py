@@ -2,6 +2,7 @@
 
 import unittest
 from collections import Counter
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -125,6 +126,51 @@ class AssignedTariffTest(unittest.TestCase):
                 evse_id = f"{prefix}E1"
                 [ruled] = germany.with_current_rules([listed("0.49", "0.69", evse_id=evse_id)], Counter())
                 self.assertIsNone(self.price(ruled, assigned("0.49", evse_id=evse_id)))
+
+    def swm(self, evse_id: str = "DELISECO5568", **fields) -> ChargingPoint:
+        return listed("0.49", "0.69", evse_id=evse_id, **{"current": Current.AC, "power_kw": 22.08} | fields)
+
+    def swm_entry(self, price: str = "0.49", evse_id: str = "CO_5568", **fields) -> ChargingPoint:
+        return replace(assigned(price, evse_id=evse_id), **{"current": Current.AC, "power_kw": 22.1} | fields)
+
+    def test_swm_is_matched_by_the_end_of_the_id(self) -> None:
+        self.assertEqual(Decimal("0.49"), self.price(self.swm(), self.swm_entry()))
+        fast = {"current": Current.DC, "power_kw": 150.0}
+        self.assertEqual(Decimal("0.69"), self.price(self.swm(**fast), self.swm_entry("0.69", **fast)))
+        # At the limits.
+        near = self.swm_entry(power_kw=24.08, latitude=48.1351 + 0.00089)
+        self.assertEqual(Decimal("0.49"), self.price(self.swm(), near))
+
+    def test_swm_is_not_matched_if_the_entry_differs(self) -> None:
+        cases = {
+            "other number": self.swm_entry(evse_id="CO_5569"),
+            "longer number": self.swm_entry(evse_id="CO_15568"),
+            "other current": self.swm_entry(current=Current.DC),
+            "unknown current": self.swm_entry(current=None),
+            "more power": self.swm_entry(power_kw=24.1),
+            "less power": self.swm_entry(power_kw=20.0),
+            "unknown power": self.swm_entry(power_kw=None),
+            "too far north": self.swm_entry(latitude=48.1351 + 0.00091),
+            "too far east": self.swm_entry(longitude=11.582 + 0.00136),
+        }
+        for name, entry in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(self.price(self.swm(), entry))
+                self.assertEqual({NOT_KNOWN: 1}, dict(self.problems))
+        self.assertIsNone(self.price(self.swm(current=None), self.swm_entry(current=None)))
+
+    def test_swm_needs_exactly_one_entry(self) -> None:
+        self.assertIsNone(self.price(self.swm(), self.swm_entry(), self.swm_entry()))
+        # An entry elsewhere with the same ID is not the charger.
+        elsewhere = self.swm_entry("0.69", latitude=50.0)
+        self.assertEqual(Decimal("0.49"), self.price(self.swm(), elsewhere, self.swm_entry()))
+
+    def test_the_end_of_the_id_counts_for_swm_only(self) -> None:
+        for evse_id in ("DEABCECO5568", "DELISCO5568", "DELIXECO5568", "ATLISECO5568", "CO5568X", "XDELISECO5568"):
+            with self.subTest(evse_id):
+                self.assertIsNone(self.price(self.swm(evse_id), self.swm_entry()))
+        # And only for the IDs that start with CO in the export.
+        self.assertIsNone(self.price(self.swm("DELISE5568"), self.swm_entry(evse_id="5568")))
 
     def test_a_tariff_that_starts_later_is_not_dropped(self) -> None:
         def dated(price: str, **validity):

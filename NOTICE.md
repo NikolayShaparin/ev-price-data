@@ -95,7 +95,7 @@ Changes: Converted to another format and combined with other sources. Prices wer
 - Licence: [CC0-1.0](https://creativecommons.org/publicdomain/zero/1.0/)
 - Source: <https://mobidata-bw.de/dataset/e-ladesaulen>
 
-Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out. Obtained via MobiData BW OCPDB (https://mobidata-bw.de/dataset/e-ladesaulen, dl-de/by-2-0, https://www.govdata.de/dl-de/by-2-0). Where several prices are listed for a charging point, the one that applies was chosen with the same provider's data (CC0-1.0) in the jeroentrappers/charging export (https://charging.appmire.be, ODbL-1.0, © the respective charge point operators), which gets it from the German access point Mobilithek.
+Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out. Obtained via MobiData BW OCPDB (https://mobidata-bw.de/dataset/e-ladesaulen, dl-de/by-2-0, https://www.govdata.de/dl-de/by-2-0). Where several prices are listed for a charging point, the one that applies was chosen with the same provider's data (CC0-1.0) in the jeroentrappers/charging export (https://charging.appmire.be, ODbL-1.0, © the respective charge point operators), which gets it from the German access point Mobilithek. A blocking fee can be missing.
 
 The export is under the [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). `history/charging_export_de/mob-echs.json.gz` contains the data of this provider from the export, converted to another format. It is only used to choose the price, and none of its records is in the published tiles.
 

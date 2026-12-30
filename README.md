@@ -85,8 +85,8 @@ All three are read every day, and the register is always shown, not only when so
 - The provider `mob-echs` of the export is only for this. It is read and has a history like the others, but its points are never published.
 - The choice is made while the sources are combined. The histories keep all tariffs, so it is made anew in each run, also for older results.
 - If the export or this provider is missing, its last good result is used for 14 days. After that the prices that depend on it are unknown. Points with one tariff keep theirs.
-- Not covered: SWM. Its points have other IDs in the export (`CO_1`) than in OCPDB (`DELISECO1`), so their prices stay unknown.
-- Both sources state some fees per minute as 0 although the operator charges them, for example ESWE Versorgung and Stadtwerke Duisburg for long sessions.
+- The points of SWM have other IDs in the export (`CO_1`) than in OCPDB (`DELISECO1`). Only for them, the end of the ID is compared, and exactly one entry must have it, the same current, the same power (±2 kW) and a position within 100 m.
+- Both sources state some fees per minute as 0 although the operator charges them, for example ESWE Versorgung and Stadtwerke Duisburg for long sessions. The prices are published, and the note on changes of the source says that a blocking fee can be missing.
 
 Which providers of the export are used is decided in `FEEDS` in `sources/germany_export.py`, with their offers on Mobilithek. A provider whose offer names no licence or may need an approval cannot be entered.
 
