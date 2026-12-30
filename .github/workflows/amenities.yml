@@ -10,6 +10,11 @@ on:
         required: false
         default: false
         type: boolean
+      force:
+        description: "Collect everything again, also what was collected this week"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -62,7 +67,37 @@ jobs:
               ;;
           esac
 
+      # After a failed run, the next one repeats only what was not collected since Monday. A drop can only be
+      # accepted by collecting again.
+      - name: Find out what was collected this week
+        id: fresh
+        env:
+          ACCEPT_DROP: ${{ inputs.accept_drop }}
+          FORCE: ${{ inputs.force }}
+          PREVIOUS_FILE: ${{ steps.previous.outputs.file }}
+          PREVIOUS_DIRECTORY: ${{ steps.previous.outputs.directory }}
+        run: |
+          args=()
+          if [ "$ACCEPT_DROP" != true ] && [ "$FORCE" != true ]; then
+            if [ -n "$PREVIOUS_FILE" ]; then
+              args+=(--superchargers "$PREVIOUS_FILE")
+            fi
+            if [ -n "$PREVIOUS_DIRECTORY" ]; then
+              args+=(--other "$PREVIOUS_DIRECTORY")
+            fi
+          fi
+          python -B -m ev_price_data.freshness "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Keep the places near Superchargers of this week
+        if: ${{ steps.fresh.outputs.superchargers == 'true' }}
+        env:
+          PREVIOUS: ${{ steps.previous.outputs.file }}
+        run: |
+          mkdir -p out-amenities
+          cp "$PREVIOUS" out-amenities/amenities.json
+
       - name: Collect the places
+        if: ${{ steps.fresh.outputs.superchargers != 'true' }}
         env:
           ACCEPT_DROP: ${{ inputs.accept_drop }}
           PREVIOUS: ${{ steps.previous.outputs.file }}
@@ -81,6 +116,7 @@ jobs:
       # A failure here must not hold back the new file for the Superchargers. The last step reports it.
       - name: Collect the places near other DC chargers
         id: other
+        if: ${{ steps.fresh.outputs.other != 'true' }}
         continue-on-error: true
         # About 3.5 hours if the server is busy. The rest of the job needs up to an hour.
         timeout-minutes: 270
@@ -133,7 +169,7 @@ jobs:
 
       # Last, so that everything else is published first.
       - name: Fail if the places near other DC chargers were not collected
-        if: ${{ steps.other.outcome != 'success' }}
+        if: ${{ steps.other.outcome != 'success' && steps.fresh.outputs.other != 'true' }}
         run: |
           echo "::error::The places near other DC chargers were not collected. Their previous files stay, if there are any."
           exit 1

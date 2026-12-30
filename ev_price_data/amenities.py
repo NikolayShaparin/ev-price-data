@@ -302,7 +302,7 @@ def one_line(problem: object) -> str:
     return " ".join(str(problem).split())
 
 
-def _previous_counts(path: Path) -> tuple[int, int]:
+def previous_counts(path: Path) -> tuple[int, int]:
     """The number of positions and of places in an earlier file."""
     try:
         content = json.loads(path.read_bytes())
@@ -344,7 +344,7 @@ def run(
     before = None
     if previous is not None:
         try:
-            before = _previous_counts(previous)
+            before = previous_counts(previous)
         except AmenitiesError as error:
             if not accept_drop:
                 raise

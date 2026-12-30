@@ -9,7 +9,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from ev_price_data import dc_amenities
@@ -65,18 +65,18 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
         done = subprocess.run(["git", *identity, *arguments], cwd=directory, capture_output=True, text=True, check=True)
         return done.stdout
 
-    def files(self, name: str, distance: int) -> Path:
+    def files(self, name: str, distance: int, created: datetime = datetime(2026, 1, 1, tzinfo=UTC)) -> Path:
         """Complete files for other DC chargers, which differ by the distance of their only place."""
         site = {"lat": 40.0, "lon": -20.0, "places": [{"category": "food", "distance": distance}]}
         directory = self.directory / name / "amenities"
-        dc_amenities._write(directory, dc_amenities._files([site], 1, datetime(2026, 12, 28, tzinfo=UTC)))
+        dc_amenities._write(directory, dc_amenities._files([site], 1, created))
         return directory
 
-    def publish(self, *directories: Path) -> None:
+    def publish(self, *directories: Path, superchargers: str = '"old"') -> None:
         """Makes the branch, with a file for the Superchargers and the given files."""
         source = self.directory / "source"
         self.git(self.directory, "init", "-q", "-b", "amenities", "source")
-        (source / "amenities.json").write_text('"old"')
+        (source / "amenities.json").write_bytes(superchargers.encode())
         for directory in directories:
             shutil.copytree(directory, source / "amenities")
         self.git(source, "add", ".")
@@ -93,35 +93,62 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
             cwd=self.work, env=os.environ | fixed | environment, capture_output=True, text=True,
         )  # fmt: skip
 
-    def weekly(self, new: Path | None, accept_drop: str = "false") -> bool:
-        """Runs the weekly job from the step for the previous files on. Returns whether it succeeds."""
+    def weekly(self, new: Path | None, accept_drop: str = "false", force: str = "false") -> bool:
+        """Runs the weekly job from the step for the previous files on. Returns whether it succeeds.
+
+        The names of the steps that were run are in `self.done`.
+        """
         by_name = steps("amenities.yml")
         names = list(by_name)
-        output = self.temp / "output"
-        output.unlink(missing_ok=True)
         environment = {
-            "NEW_FILE": '"new"', "NEW_DIRECTORY": new.relative_to(self.directory).as_posix() if new else "",
-            "ACCEPT_DROP": accept_drop,
+            "NEW_FILE": '"new"', "ACCEPT_DROP": accept_drop, "FORCE": force,
+            "NEW_DIRECTORY": "../" + new.relative_to(self.directory).as_posix() if new else "",
         }  # fmt: skip
-        if new:
-            environment["NEW_DIRECTORY"] = "../" + environment["NEW_DIRECTORY"]
-        outcome, outputs, succeeded = "", {}, True
+        self.done: list[str] = []
+        outputs: dict[str, str] = {}
+        outcome, succeeded = "skipped", True
+        # What the conditions mean. Each step has exactly the one here, or none.
+        conditions = {
+            "Keep the places near Superchargers of this week": (
+                "steps.fresh.outputs.superchargers == 'true'",
+                lambda: outputs["superchargers"] == "true",
+            ),
+            "Collect the places": (
+                "steps.fresh.outputs.superchargers != 'true'",
+                lambda: outputs["superchargers"] != "true",
+            ),
+            "Collect the places near other DC chargers": (
+                "steps.fresh.outputs.other != 'true'",
+                lambda: outputs["other"] != "true",
+            ),
+            "Keep the previous places near other DC chargers": (
+                "steps.other.outcome != 'success' && steps.previous.outputs.directory != ''",
+                lambda: outcome != "success" and "directory" in outputs,
+            ),
+            "Fail if the places near other DC chargers were not collected": (
+                "steps.other.outcome != 'success' && steps.fresh.outputs.other != 'true'",
+                lambda: outcome != "success" and outputs["other"] != "true",
+            ),
+        }
         for name in names[names.index("Get the previous files") :]:
             step = by_name[name]
-            if name == "Keep the previous places near other DC chargers":
-                self.assertIn("steps.other.outcome != 'success' && steps.previous.outputs.directory != ''", step)
-                if outcome == "success" or "directory" not in outputs:
-                    continue
-            elif name == "Fail if the places near other DC chargers were not collected":
-                self.assertIn("if: ${{ steps.other.outcome != 'success' }}", step)
-                if outcome == "success":
-                    continue
-            else:
-                self.assertNotIn("        if: ", step)
-            previous = outputs.get("file" if name == "Collect the places" else "directory", "")
-            done = self.run_step(step, PREVIOUS=previous, **environment)
-            if name == "Get the previous files" and output.exists():
-                outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+            stated = re.findall(r"^        if: \$\{\{ (.*) \}\}$", step, re.MULTILINE)
+            expected, applies = conditions.get(name, (None, lambda: True))
+            self.assertEqual(stated, [expected] if expected else [])
+            if not applies():
+                continue
+            self.done.append(name)
+            uses_file = "PREVIOUS: ${{ steps.previous.outputs.file }}" in step
+            previous = {
+                "PREVIOUS": outputs.get("file" if uses_file else "directory", ""),
+                "PREVIOUS_FILE": outputs.get("file", ""),
+                "PREVIOUS_DIRECTORY": outputs.get("directory", ""),
+            }
+            output = self.temp / "output"
+            output.unlink(missing_ok=True)
+            done = self.run_step(step, **previous, **environment)
+            if output.exists():
+                outputs |= dict(line.split("=", 1) for line in output.read_text().splitlines())
             if name == "Collect the places near other DC chargers":
                 self.assertIn("continue-on-error: true", step)
                 outcome = "failure" if done.returncode else "success"
@@ -148,17 +175,32 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
         """GitHub takes an unknown name in an expression for an empty text, so a mistake would not show."""
         workflow = (ROOT / ".github" / "workflows" / "amenities.yml").read_text("utf-8")
         inputs = workflow.split("    inputs:\n")[1].split("\npermissions:")[0]
-        self.assertEqual(re.findall(r"^      (\w+):$", inputs, re.MULTILINE), ["accept_drop"])
+        self.assertEqual(re.findall(r"^      (\w+):$", inputs, re.MULTILINE), ["accept_drop", "force"])
+        self.assertEqual(re.findall(r"^        default: (.*)$", inputs, re.MULTILINE), ["false", "false"])
         self.assertIn("\n    timeout-minutes: 355\n", workflow)
 
         by_name = steps("amenities.yml")
         accept_drop = "ACCEPT_DROP: ${{ inputs.accept_drop }}"
         for name, *lines in (
             ("Get the previous files", "id: previous"),
-            ("Collect the places", accept_drop, "PREVIOUS: ${{ steps.previous.outputs.file }}"),
+            (
+                "Find out what was collected this week",
+                "id: fresh",
+                accept_drop,
+                "FORCE: ${{ inputs.force }}",
+                "PREVIOUS_FILE: ${{ steps.previous.outputs.file }}",
+                "PREVIOUS_DIRECTORY: ${{ steps.previous.outputs.directory }}",
+            ),
+            (
+                "Keep the places near Superchargers of this week",
+                "if: ${{ steps.fresh.outputs.superchargers == 'true' }}",
+                "PREVIOUS: ${{ steps.previous.outputs.file }}",
+            ),
+            ("Collect the places", "if: ${{ steps.fresh.outputs.superchargers != 'true' }}", accept_drop, "PREVIOUS: ${{ steps.previous.outputs.file }}"),
             (
                 "Collect the places near other DC chargers",
                 "id: other",
+                "if: ${{ steps.fresh.outputs.other != 'true' }}",
                 "continue-on-error: true",
                 "timeout-minutes: 270",
                 accept_drop,
@@ -171,7 +213,7 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
             ),
             (
                 "Fail if the places near other DC chargers were not collected",
-                "if: ${{ steps.other.outcome != 'success' }}",
+                "if: ${{ steps.other.outcome != 'success' && steps.fresh.outputs.other != 'true' }}",
             ),
         ):
             for line in lines:
@@ -204,6 +246,64 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
         arguments = (self.temp / "arguments").read_text()
         self.assertNotIn("--previous", arguments)
         self.assertIn("--accept-drop", arguments)
+
+    def superchargers(self, created: datetime) -> str:
+        """A usable file, with a line break at its end as in the published one."""
+        site = {"lat": 40.0, "lon": -20.0, "places": []}
+        return json.dumps({"schema": 1, "created": created.isoformat(), "sites": [site], "name": "é"}) + "\n"
+
+    def branch(self) -> dict[str, str]:
+        """The hash of the content of each file on the branch, except the README."""
+        lines = self.git(self.origin, "ls-tree", "-r", "amenities").splitlines()
+        return {path: entry.split()[2] for entry, path in (line.split("\t") for line in lines) if path != "README.md"}
+
+    COLLECTIONS = ("Collect the places", "Collect the places near other DC chargers")
+
+    def collected(self) -> list[bool]:
+        return [name in self.done for name in self.COLLECTIONS]
+
+    def test_repeated_run_collects_only_what_failed(self) -> None:
+        now = datetime.now(UTC)
+        self.publish(self.files("old", 1), superchargers=self.superchargers(now))
+        before = self.branch()
+        self.assertTrue(self.weekly(self.files("new", 2)))
+        self.assertEqual(self.collected(), [False, True])
+        self.assertEqual(self.published()[1], 2)
+        self.assertEqual(self.branch()["amenities.json"], before["amenities.json"])
+
+    def test_repeated_run_that_fails_again(self) -> None:
+        self.publish(self.files("old", 1), superchargers=self.superchargers(datetime.now(UTC)))
+        before = self.branch()
+        self.assertFalse(self.weekly(None))
+        self.assertEqual(self.collected(), [False, True])
+        self.assertEqual(self.branch(), before)
+
+    def test_run_with_nothing_to_collect_publishes_the_same_files_and_succeeds(self) -> None:
+        now = datetime.now(UTC)
+        self.publish(self.files("old", 1, now), superchargers=self.superchargers(now))
+        before = self.branch()
+        self.assertEqual(len(before), 3)
+        self.assertTrue(self.weekly(None))
+        self.assertEqual(self.collected(), [False, False])
+        self.assertEqual(self.branch(), before)
+
+    def test_fresh_files_for_dc_chargers_are_kept_beside_new_ones_for_superchargers(self) -> None:
+        now = datetime.now(UTC)
+        self.publish(self.files("old", 1, now), superchargers=self.superchargers(now - timedelta(days=8)))
+        self.assertTrue(self.weekly(None))
+        self.assertEqual(self.collected(), [True, False])
+        self.assertEqual(self.published(), ("new", 1))
+
+    def test_forced_run_collects_everything(self) -> None:
+        now = datetime.now(UTC)
+        self.publish(self.files("old", 1, now), superchargers=self.superchargers(now))
+        new = self.files("new", 2, now)
+        for options in ({"force": "true"}, {"accept_drop": "true"}):
+            with self.subTest(options):
+                shutil.rmtree(self.work / "out-amenities", ignore_errors=True)
+                self.assertTrue(self.weekly(new, **options))
+                self.assertEqual(self.collected(), [True, True])
+                self.assertEqual("--accept-drop" in (self.temp / "arguments").read_text(), "accept_drop" in options)
 
     def daily(self) -> str:
         """Runs the daily steps about these files. Returns the output of the one that gets them."""

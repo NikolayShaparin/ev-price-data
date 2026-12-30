@@ -34,6 +34,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/amenities.py` | Collects the places near Tesla Superchargers |
 | `ev_price_data/dc_positions.py` | Finds the positions of the ad-hoc chargers with DC |
 | `ev_price_data/dc_amenities.py` | Collects the places near these positions, and checks the files |
+| `ev_price_data/freshness.py` | Tells the weekly workflow which places were already collected this week |
 | `.github/workflows/daily.yml` | Daily GitHub Actions build, GitHub Pages deploy, and monthly status commit |
 | `.github/workflows/status-fr.yml` | Publishes the live status of France |
 | `.github/workflows/amenities.yml` | Collects the places near Tesla Superchargers and near other DC chargers once a week |
@@ -130,6 +131,8 @@ The positions of the Superchargers and the places come from OpenStreetMap only; 
 The files below `amenities/` hold the places near the DC chargers of other operators, by map area. They are described in [docs/format.md](docs/format.md#places-near-other-dc-chargers-amenities).
 
 `amenities.yml` collects them after those near the Superchargers and stores them on the same branch. If that fails, the new file for the Superchargers is published with the previous files for the other chargers, and the run is marked as failed, so the trigger starts it again the next day. If the collection for the Superchargers fails, nothing is published. `accept_drop` applies to both.
+
+Such a repeated run collects only what is missing. Files that are usable and were collected since Monday, midnight UTC, are published again without a change, and leaving them out is no failure. The weekly run on Monday collects everything. A manual start does so on any day with `force`, or with `accept_drop`, which includes it. One case remains: if the collection for the other DC chargers fails every day, it is also repeated every day. That costs little if it fails early, but with a lasting fault near its end it means up to 4 hours of requests per day, until someone fixes the fault or disables the workflow.
 
 The daily workflow copies the files from the branch into both publications, but only if the index is valid and every file that it lists is there with its hash. Otherwise it gives a warning and publishes the prices without them.
 
