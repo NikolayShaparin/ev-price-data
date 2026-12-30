@@ -21,7 +21,8 @@ concurrency:
 jobs:
   update-amenities:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    # GitHub ends a job after 6 hours.
+    timeout-minutes: 355
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,7 +82,8 @@ jobs:
       - name: Collect the places near other DC chargers
         id: other
         continue-on-error: true
-        timeout-minutes: 240
+        # About 3.5 hours if the server is busy. The rest of the job needs up to an hour.
+        timeout-minutes: 270
         env:
           ACCEPT_DROP: ${{ inputs.accept_drop }}
           PREVIOUS: ${{ steps.previous.outputs.directory }}

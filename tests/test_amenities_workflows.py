@@ -149,7 +149,7 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "amenities.yml").read_text("utf-8")
         inputs = workflow.split("    inputs:\n")[1].split("\npermissions:")[0]
         self.assertEqual(re.findall(r"^      (\w+):$", inputs, re.MULTILINE), ["accept_drop"])
-        self.assertIn("\n    timeout-minutes: 330\n", workflow)
+        self.assertIn("\n    timeout-minutes: 355\n", workflow)
 
         by_name = steps("amenities.yml")
         accept_drop = "ACCEPT_DROP: ${{ inputs.accept_drop }}"
@@ -160,7 +160,7 @@ class AmenitiesWorkflowsTest(unittest.TestCase):
                 "Collect the places near other DC chargers",
                 "id: other",
                 "continue-on-error: true",
-                "timeout-minutes: 240",
+                "timeout-minutes: 270",
                 accept_drop,
                 "PREVIOUS: ${{ steps.previous.outputs.directory }}",
             ),

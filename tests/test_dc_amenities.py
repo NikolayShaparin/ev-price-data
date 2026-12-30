@@ -142,13 +142,20 @@ class DcAmenitiesTest(unittest.TestCase):
         with (
             mock.patch.object(dc_amenities, "_MINIMUM_POSITIONS", 10),
             mock.patch.object(dc_amenities, "_MINIMUM_STATIONS", 4),
+            mock.patch.object(dc_amenities, "_MINIMUM_PLACES", 3),
         ):
             self.assert_fails(Web(5, stations(4)), "only 9 positions, at least 10", None, accept_drop=True)
             self.assert_fails(Web(9, stations(3)), "only 3 stations in Switz.*at least 4", None, accept_drop=True)
-            self.assertEqual(self.run_with(Web(6, stations(4), answer()))["sites"], 10)
+            places = [cafe(1), node(2, LAT, amenity="fuel"), node(3, LAT, shop="kiosk")]
+            empty = Web(6, stations(4), answer())
+            self.assert_fails(empty, "only 0 places, at least 3", None, accept_drop=True)
+            near_one = [node(n, LAT - 0.0015, amenity=a) for n, a in ((1, "cafe"), (2, "fuel"))]
+            self.assert_fails(Web(6, stations(4), answer(*near_one)), "only 2 places, at least 3", None)
+            self.assertEqual(self.run_with(Web(6, stations(4), answer(*places)))["sites"], 10)
 
     def test_minimums_of_a_first_run(self) -> None:
         self.assertEqual((dc_amenities._MINIMUM_POSITIONS, dc_amenities._MINIMUM_STATIONS), (25_000, 2_300))
+        self.assertEqual(dc_amenities._MINIMUM_PLACES, 85_000)
 
     def test_drop_of_positions(self) -> None:
         self.assert_fails(Web(4, stations(2)), "only 6 positions, 10 before", self.previous(10))

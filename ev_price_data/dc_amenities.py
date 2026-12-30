@@ -39,6 +39,7 @@ _BATCH = 100
 # Without a previous index, fewer than this are taken for a broken answer or dataset.
 _MINIMUM_POSITIONS = 25_000
 _MINIMUM_STATIONS = 2_300
+_MINIMUM_PLACES = 85_000
 _COUNTS = ("sites", "places", "mappedStations")
 _TILE_PATH = re.compile(rf"{_ZOOM}/[0-9]+/[0-9]+\.json")
 _LOG = logging.getLogger("ev_price_data.dc_amenities")
@@ -100,7 +101,7 @@ def run(
         sites = collect(server, positions, _BATCH)
 
     per_category = count_places(sites)
-    verify("places", "places", per_category.total())
+    verify("places", "places", per_category.total(), _MINIMUM_PLACES)
     files = _files(sites, len(stations), created)
     _write(output, files)
     _LOG.info(

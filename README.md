@@ -138,11 +138,11 @@ python -B -m ev_price_data.dc_amenities collect --dataset-url URL --output DIREC
 python -B -m ev_price_data.dc_amenities check DIRECTORY
 ```
 
-`collect` creates the directory `--output`, which must not exist yet. It takes about 2 hours, mostly pauses. `--user-agent` replaces the one with the address of this repository, for runs by hand. `check` fails if the index is unusable, or if a file that it lists is missing or changed.
+`collect` creates the directory `--output`, which must not exist yet. It takes 2 to 4 hours, depending on how busy the server is. `--user-agent` replaces the one with the address of this repository, for runs by hand. `check` fails if the index is unusable, or if a file that it lists is missing or changed.
 
 - **Positions**: those of the sites with DC in the published tiles of the main dataset below `--dataset-url`. DC of any power counts, and points whose current is not stated count from 50 kW, because public AC charging ends at about 44 kW. The dataset of Switzerland and Liechtenstein is not under ODbL, so its positions are not used: there, all charging stations in OpenStreetMap count, also those with only AC. Positions closer than 30 m to each other become one.
 - **Server**: as for the Superchargers, but with 100 positions per request.
-- **Safeguards**: nothing is written if a request fails for good, if an answer is incomplete, or if there are more than 30% fewer positions, places, or stations in Switzerland and Liechtenstein than in the previous files. The stations count on their own as well, because they are only about 9% of all positions. Without previous files there must be 25,000 positions, among them 2,300 such stations. `--accept-drop` accepts a drop or unusable previous files, but never a dataset without any DC charger.
+- **Safeguards**: nothing is written if a request fails for good, if an answer is incomplete, or if there are more than 30% fewer positions, places, or stations in Switzerland and Liechtenstein than in the previous files. The stations count on their own as well, because they are only about 9% of all positions. Without previous files there must be 25,000 positions, among them 2,300 such stations, and 85,000 places. `--accept-drop` accepts a drop or unusable previous files, but never a dataset without any DC charger.
 
 ## The published state
 
