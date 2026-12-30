@@ -1,13 +1,14 @@
-"""Germany: selected providers from the `jeroentrappers/charging` NDJSON export, as a backup for OCPDB.
+"""Germany: selected providers from the `jeroentrappers/charging` NDJSON export.
 
-The export reads the feeds of the providers itself, so it also has them while OCPDB cannot be reached. Its format and
-its known limits are described in `belgium.py`. The rules of `germany.py` for prices apply here too.
+`FEEDS` lists the providers and what each is for: a backup for OCPDB, or only for looking up which of several tariffs
+in OCPDB applies to a point (`germany.with_assigned_tariffs`). The export reads the feeds of the providers itself, so it
+also has them while OCPDB cannot be reached. Its format and its known limits are described in `belgium.py`. The rules of
+`germany.py` for prices apply here too, except to the points that are only for looking up: they are kept as read,
+because the rules apply to the points of OCPDB for which they are looked up.
 
 The export leaves out some terms of the fees that OCPDB states. The price of a point is therefore unknown if its tariff
-
-- has a paid fee per minute from the start of the session. It is usually the earliest of several fees that contradict
-  each other or rise later, and the others are missing.
-- has any paid fee per minute and is of an operator in `_CONTRADICTING_FEES`.
+has a paid fee per minute from the start of the session. It is usually the earliest of several fees that contradict
+each other or rise later, and the others are missing.
 
 The downloaded files have to match the sizes and checksums in the manifest, and the export must not be older than
 `MAX_AGE`.
@@ -19,8 +20,8 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -34,13 +35,68 @@ SOURCE = "charging_export_de"
 MAX_AGE = timedelta(days=3)
 """Of the export. Without a limit, the prices of one that is no longer made would count as new forever."""
 
-ALLOWED_CPOS: frozenset[str] = frozenset({"mob-chargecloudgmbh", "mob-enbwag", "mob-desma"})
-"""Those of the export that are also enabled in `germany.py`: datex2_chargecloud, datex2_enbw and datex2_smatrics."""
 
-_CONTRADICTING_FEES = ("Stadtwerke Heidelberg Energie GmbH", "öPA Verkehrsgesellschaft mbH")
-"""Operators for which OCPDB also lists fees of 0 that contradict the paid one, and the export only the paid one.
-As compared on 2026-12-26, this is so at all their points with a paid fee that starts later, and at none of any other
-operator."""
+@dataclass(frozen=True, kw_only=True)
+class Feed:
+    """A provider of the export that may be used, with its offer on Mobilithek.
+
+    Raises ValueError if something is not stated, or if the offer requires an approval. The licence of the export does
+    not replace that of the provider, and what the public offer does not settle is not used.
+    """
+
+    publisher: str
+    offer: str
+    """ID of the offer, which is at `https://mobilithek.info/offers/<ID>`."""
+    licence: str
+    """That of the offer, by its SPDX name."""
+    approval_required: bool | None
+    """`providerApprovalRequired` of the offer. None if it was not read."""
+    approval_required_for_anonymous_access: bool | None
+    """`providerApprovalAnonymousAccessRequired` of the offer. None if it was not read."""
+    checked: date
+    """When the offer was read."""
+    confirmed_by: tuple[str, ...]
+    """Whose prices equal those of the feed: operators by what they publish, or the same feed in OCPDB."""
+    lookup_only: bool = False
+    """Its points are never published."""
+
+    def __post_init__(self) -> None:
+        for name in ("publisher", "offer", "licence", "checked", "confirmed_by"):
+            if not getattr(self, name):
+                raise ValueError(f"Feed without {name}: {self}")
+        # Neither True nor None will do.
+        if self.approval_required is not False or self.approval_required_for_anonymous_access is not False:
+            raise ValueError(f"Feed that may need an approval: {self}")
+
+
+FEEDS: dict[str, Feed] = {
+    "mob-enbwag": Feed(
+        publisher="EnBW AG",
+        offer="907574882292453376",
+        licence="CC-BY-4.0",
+        approval_required=False,
+        approval_required_for_anonymous_access=False,
+        checked=date(2026, 12, 30),
+        confirmed_by=("datex2_enbw in OCPDB",),
+    ),
+    "mob-echs": Feed(
+        publisher="smartlab Innovationsgesellschaft mbH",
+        offer="996825300704600064",
+        licence="CC0-1.0",
+        approval_required=False,
+        approval_required_for_anonymous_access=False,
+        checked=date(2026, 12, 30),
+        confirmed_by=("ESWE Versorgung", "Stadtwerke Konstanz", "SWM", "Stadtwerke Duisburg"),
+        lookup_only=True,
+    ),
+}
+"""By `cpo_id` of the export, the preferred one first.
+
+Left out on purpose: `mob-chargecloudgmbh` and `mob-desma` (SMATRICS), whose offers require an approval for anonymous
+access. OCPDB has both, published by an official body."""
+
+ALLOWED_CPOS: tuple[str, ...] = tuple(FEEDS)
+LOOKUP_CPOS: frozenset[str] = frozenset(cpo for cpo, feed in FEEDS.items() if feed.lookup_only)
 
 _PER_MINUTE = (ComponentKind.MINUTE, ComponentKind.CHARGING, ComponentKind.IDLE)
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -109,8 +165,8 @@ def read_points(paths: Sequence[Path], problems: Counter[str]) -> Iterator[Charg
     """All usable German charging points from allowed CPOs.
 
     A point has the greatest power of its connectors and all their differing tariffs, so that tariffs
-    which contradict each other leave the price unknown. An EVSE ID that several providers list counts
-    for the first one only.
+    which contradict each other leave the price unknown. Points of different providers stay apart, also those
+    with the same EVSE ID.
     """
     points: dict[object, ChargingPoint] = {}
     for path in paths:
@@ -128,34 +184,33 @@ def read_points(paths: Sequence[Path], problems: Counter[str]) -> Iterator[Charg
                     problems["point: unreadable"] += 1
                     continue
                 evse_id = point.matching_id
-                known = None if evse_id is None else points.get(evse_id)
-                if evse_id is None:
-                    points[len(points)] = point
-                elif known is None:
-                    points[evse_id] = point
-                elif known.sub_source != point.sub_source:
-                    problems["point: EVSE ID occurs twice"] += 1
-                else:
-                    points[evse_id] = belgium._joined(known, point)
+                key = len(points) if evse_id is None else (point.sub_source, evse_id)
+                known = points.get(key)
+                points[key] = point if known is None else belgium._joined(known, point)
     yield from with_current_rules(points.values(), problems)
 
 
 def with_current_rules(points: Iterable[ChargingPoint], problems: Counter[str]) -> Iterator[ChargingPoint]:
     """Points as the rules for positions and prices leave them today, also those of an earlier run.
 
-    Points that already follow the rules stay the same.
+    Points that already follow the rules stay the same, and so do those that are only for looking up.
     """
-    for point in germany.with_current_rules(points, problems):
-        if _has_uncertain_fee(point):
-            problems["point: fee that the export may state incompletely"] += 1
-            point = replace(point, tariffs=(belgium._UNKNOWN_TARIFF,))
-        yield point
+    for point in points:
+        if point.sub_source in LOOKUP_CPOS:
+            yield point
+            continue
+        for ruled in germany.with_current_rules((point,), problems):
+            if _has_uncertain_fee(ruled):
+                problems["point: fee that the export may state incompletely"] += 1
+                ruled = replace(ruled, tariffs=(belgium._UNKNOWN_TARIFF,))
+            yield ruled
 
 
 def _has_uncertain_fee(point: ChargingPoint) -> bool:
-    paid = [c for t in point.tariffs for c in t.components if c.kind in _PER_MINUTE and c.price]
-    return any(c.conditions.from_minute == 0 for c in paid) or (
-        bool(paid) and (point.operator or "").casefold() in {name.casefold() for name in _CONTRADICTING_FEES}
+    return any(
+        c.kind in _PER_MINUTE and c.price and c.conditions.from_minute == 0
+        for t in point.tariffs
+        for c in t.components
     )
 
 

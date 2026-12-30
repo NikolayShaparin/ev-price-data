@@ -17,7 +17,9 @@ is read after all if something of it is published, as keeping it would lose that
 
 A source can consist of parts, each with a last good result of its own. If only some parts can be
 read, those are used, and the others are treated like a source that failed. Such a source is kept
-or read as a whole.
+or read as a whole. A part can be only for looking up: it has a history like the others, but its
+points are never published. They decide which tariff applies where another source lists several.
+Histories keep the points as read, so that decision is made anew in each run.
 
 A source can have a patient way of reading, which waits longer for a busy server, but not once all
 other sources of its dataset are read.
@@ -140,6 +142,11 @@ _DE_EXPORT_CHANGES = (
     CHANGES + " Obtained via the jeroentrappers/charging export (https://charging.appmire.be, ODbL-1.0),"
     " which gets it from the German access point Mobilithek."
 )
+_ASSIGNED = (
+    " Where several prices are listed for a charging point, the one that applies was chosen with the same provider's"
+    " data (CC0-1.0) in the jeroentrappers/charging export (https://charging.appmire.be, ODbL-1.0,"
+    " © the respective charge point operators), which gets it from the German access point Mobilithek."
+)
 _BNETZA_CHANGES = (
     "Converted to another format and combined with other sources. Prices are not included; Tesla sites and"
     f" entries near a charger of the same speed from another source were left out. Register: {bnetza.PAGE_URL}"
@@ -221,29 +228,15 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
     ),
     "ocpdb/datex2_e_clearing_net": SourceDescription(
         name="e-clearing.net via OCPDB (Germany)",
-        credit="smartlab / e-clearing.net, MobiData BW",
+        credit="smartlab / e-clearing.net, MobiData BW, jeroentrappers/charging",
         licence=CC0_1,
-        changes=_MOBIDATA_CHANGES,
+        changes=_MOBIDATA_CHANGES + _ASSIGNED,
         url=_MOBIDATA_PAGE,
-    ),
-    "charging_export_de/mob-chargecloudgmbh": SourceDescription(
-        name="chargecloud via charging export (Germany)",
-        credit="chargecloud GmbH, Mobilithek, jeroentrappers/charging",
-        licence=CC0_1,
-        changes=_DE_EXPORT_CHANGES,
-        url=_DE_EXPORT_PAGE,
     ),
     "charging_export_de/mob-enbwag": SourceDescription(
         name="EnBW via charging export (Germany)",
         credit="EnBW AG, Mobilithek, jeroentrappers/charging",
         licence=CC_BY_4,
-        changes=_DE_EXPORT_CHANGES,
-        url=_DE_EXPORT_PAGE,
-    ),
-    "charging_export_de/mob-desma": SourceDescription(
-        name="SMATRICS via charging export (Germany)",
-        credit="SMATRICS, Mobilithek, jeroentrappers/charging",
-        licence=CC0_1,
         changes=_DE_EXPORT_CHANGES,
         url=_DE_EXPORT_PAGE,
     ),
@@ -327,6 +320,8 @@ class SourceAdapter:
     """Like `fetch`, but waits longer for a busy server, until the event is set."""
     parts: tuple[str, ...] = ()
     """Sub-sources with a last good result of their own each, the preferred one first. No others are published."""
+    lookup_parts: frozenset[str] = frozenset()
+    """Those of `parts` that are never published, only used to choose between the tariffs of another source."""
     after: str | None = None
     """A source that comes before this one and asks the same server. If it is read, this one is read after it."""
 
@@ -335,7 +330,14 @@ class SourceAdapter:
         if not self.parts:
             return (self,)
         return tuple(
-            replace(self, name=f"{self.name}/{part}", sub_sources=frozenset({part}), parts=()) for part in self.parts
+            replace(
+                self,
+                name=f"{self.name}/{part}",
+                sub_sources=frozenset({part}),
+                parts=(),
+                lookup_parts=self.lookup_parts & {part},
+            )
+            for part in self.parts
         )
 
 
@@ -368,11 +370,13 @@ def _fetch_belgium(directory: Path, problems: Counter[str], _now: datetime) -> t
     return list(belgium.read_points(ndjson_paths, problems)), belgium.data_time(index_path)
 
 
-def _fetch_germany_export(
-    directory: Path, problems: Counter[str], _now: datetime
-) -> tuple[list[ChargingPoint], datetime]:
+def _fetch_germany_export(directory: Path, problems: Counter[str], _now: datetime) -> _Read:
     index_path, ndjson_paths = germany_export.download_files(directory)
-    return list(germany_export.read_points(ndjson_paths, problems)), germany_export.data_time(index_path)
+    # A provider that is missing in the export has no points, so its last good result is used.
+    parts: dict[str, list[ChargingPoint]] = {cpo: [] for cpo in germany_export.ALLOWED_CPOS}
+    for point in germany_export.read_points(ndjson_paths, problems):
+        parts[point.sub_source or ""].append(point)
+    return parts, germany_export.data_time(index_path)
 
 
 def _fetch_bnetza(directory: Path, problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
@@ -410,12 +414,13 @@ MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
         warn_about=germany.DIFFERS_FROM_CONFIRMED,
         parts=germany.ENABLED_SUB_SOURCES,
     ),
-    # Stands in for three providers of OCPDB.
+    # Stands in for one provider of OCPDB, and tells which tariff applies at the points of another one.
     SourceAdapter(
         "charging_export_de",
         _fetch_germany_export,
-        sub_sources=germany_export.ALLOWED_CPOS,
         current_rules=germany_export.with_current_rules,
+        parts=germany_export.ALLOWED_CPOS,
+        lookup_parts=germany_export.LOOKUP_CPOS,
     ),
     SourceAdapter("charging_export", _fetch_belgium, sub_sources=belgium.ALLOWED_CPOS),
     SourceAdapter("osm", _fetch_italy, is_register=True, fetch_patiently=_fetch_italy),
@@ -437,7 +442,7 @@ class RunSummary:
     source_warnings: list[str]
     """About sources that are missing, reused or expired, prices to check again, and old exchange rates."""
     missing_sources: list[str] = field(default_factory=list)
-    """Sources of the main dataset, or their parts, of which nothing is published."""
+    """Sources of the main dataset, or their parts, without any result, also of parts that are only for looking up."""
 
 
 @dataclass
@@ -669,6 +674,7 @@ def _publishable(adapter: SourceAdapter, descriptions: Mapping[str, SourceDescri
     return lambda source, part: (
         (f"{source}/{part}" if part else source) in descriptions
         and (adapter.sub_sources is None or part in adapter.sub_sources)
+        and part not in adapter.lookup_parts
     )
 
 
@@ -739,7 +745,11 @@ def _load_previous_state(
             continue
         publishable = _publishable(adapter, descriptions)
         good = loaded.good
-        points = tuple(p for p in good.points if publishable(p.source, p.sub_source or ""))
+        points = tuple(
+            p
+            for p in good.points
+            if publishable(p.source, p.sub_source or "") or (p.sub_source or "") in adapter.lookup_parts
+        )
         # The history of the whole source also has the points of the other parts, which are left out here.
         if len(points) != len(good.points) and not from_whole:
             _source_log(adapter.name).info(
@@ -912,6 +922,7 @@ def _build_dataset(
     be downloaded and there is no new result; other problems with it affect only this dataset.
     """
     all_points: list[ChargingPoint] = []
+    lookup_points: list[ChargingPoint] = []
     # Without prices, so they come after all others and hide no point of a less preferred source.
     expired_points: list[ChargingPoint] = []
     source_times: dict[str, datetime] = {}
@@ -999,9 +1010,17 @@ def _build_dataset(
             if previous_history is None:
                 listed = _listed_counts(previous.index, unit.name, _publishable(unit, descriptions))
                 if listed is not None:
-                    # The index states points instead of sites.
+                    # The index states points instead of sites. It counts prices that were chosen while combining,
+                    # and the choice is not made yet, so every point with a choice counts as one with a price.
                     lower = not usable or history.is_dropped(
-                        Counts(len(new_result.points), new_result.counts.priced_points), Counts(*listed), tolerated_loss
+                        Counts(
+                            len(new_result.points),
+                            _count_source(
+                                tuple(germany.with_first_tariffs(new_result.points, now)), now, limits.units_per_euro
+                            ).priced_points,
+                        ),
+                        Counts(*listed),
+                        tolerated_loss,
                     )
                     unusable = previous.unusable.get(unit.name)
                     problem = (
@@ -1035,20 +1054,28 @@ def _build_dataset(
                 choice.sites_lost,
                 extra={"reason": detail},
             )
+            is_lookup = bool(unit.lookup_parts)
             if not choice.points:
                 missing.append(unit.name)
+                absent = "not available for choosing prices" if is_lookup else "not in the dataset"
                 if kept:
-                    log.info("not in the dataset, there is no earlier result to keep")
+                    log.info("%s, there is no earlier result to keep", absent)
                 else:
-                    to_warn.setdefault(f"not in the dataset, {detail}", []).append(unit.name)
+                    to_warn.setdefault(f"{absent}, {detail}", []).append(unit.name)
             elif choice.reason not in (Reason.NEW, Reason.FIRST) and (not kept or choice.expired):
                 if choice.reason in (Reason.FAILED, Reason.EMPTY, Reason.DROPPED, Reason.KEPT):
                     detail += f", using the result of {choice.data_time:%Y-%m-%d}"
                 if choice.expired:
-                    detail += ", which has expired and is published without prices"
+                    detail += ", which has expired and is " + (
+                        "no longer used for choosing prices" if is_lookup else "published without prices"
+                    )
                 to_warn.setdefault(detail, []).append(unit.name)
             if choice.history is not None:
                 histories_to_save.append((unit.name, choice.history))
+            if is_lookup:
+                # Its sites are not in the dataset, so none of them can be lost there.
+                lookup_points.extend(choice.points)
+                continue
             if choice.data_time is not None:
                 source_times[unit.name] = choice.data_time
             accepted_loss += choice.sites_lost
@@ -1065,8 +1092,10 @@ def _build_dataset(
 
     with _stage(f"{prefix}combining"):
         combined_problems: Counter[str] = Counter()
+        # Before the other steps, and not in the histories, so that a missing lookup never freezes another source.
+        assigned = germany.with_assigned_tariffs([*all_points, *expired_points], lookup_points, now, combined_problems)
         # Step 6: run Tesla removal again in case a reused history predates a new Tesla rule.
-        no_tesla = without_tesla([*all_points, *expired_points], combined_problems)
+        no_tesla = without_tesla(assigned, combined_problems)
         # Step 7: keep each EVSE ID from the first (most preferred) source only.
         deduped = without_duplicates(no_tesla, combined_problems)
         # Step 8: build sites and compute prices.

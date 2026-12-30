@@ -8,6 +8,8 @@ Records of sources that `index.json` lists as CC BY 4.0 remain under [CC BY 4.0]
 
 Whether data under CC BY 4.0 can be part of a database under the ODbL is not settled. This dataset therefore keeps the two apart: the ODbL applies to the database as a whole, and each record names its source, so that the records under CC BY 4.0 can be recognised. They remain under that licence. The same source key leads to the credit, the licence and the note on changes in `index.json`. Data of MobiData BW is in addition obtained under the [Data licence Germany – attribution – version 2.0](https://www.govdata.de/dl-de/by-2-0).
 
+Some data for Belgium and Germany is obtained from the [jeroentrappers/charging export](https://charging.appmire.be), which is under the ODbL 1.0, © the respective charge point operators. For e-clearing.net it only decides which of several listed prices applies to a charging point.
+
 If you hold rights in one of the sources and see a problem, please [open an issue](https://github.com/NikolayShaparin/ev-price-data/issues) in the repository of this dataset.
 
 `LICENSE-DATA.md`, `NOTICE.md` and `sfoe/NOTICE.md` describe these licences and are not part of a dataset.

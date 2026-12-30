@@ -18,7 +18,7 @@ from unittest.mock import patch
 from ev_price_data import history, run
 from ev_price_data.checks import Report
 from ev_price_data.dataset import Licence
-from ev_price_data.model import ChargingPoint
+from ev_price_data.model import ChargingPoint, TariffUse
 from ev_price_data.download import LONGEST_PAUSE_SECONDS, DownloadError
 from ev_price_data.run import (
     RATES_FILE,
@@ -1273,8 +1273,8 @@ class GermanSourcesTest(_BuildTest):
         adapters = {}
         for name, points in results.items():
             fetch = (_failing_adapter(name) if points is None else _current_adapter(name, points)).fetch
-            if name == "ocpdb":
-                adapters[name] = replace(self.real[name], parts=(self.PART,), fetch=_as_part(self.PART, fetch))
+            if part := {"ocpdb": self.PART, "charging_export_de": self.CPO}.get(name):
+                adapters[name] = replace(self.real[name], parts=(part,), fetch=_as_part(part, fetch))
             else:
                 adapters[name] = replace(self.real[name], fetch=fetch)
         return adapters
@@ -1307,7 +1307,8 @@ class GermanSourcesTest(_BuildTest):
         names = [a.name for a in run.MAIN_ADAPTERS]
         self.assertEqual(names.index("ocpdb") + 1, names.index("charging_export_de"))
         self.assertEqual("bnetza", names[-1])
-        self.assertEqual(run.germany_export.ALLOWED_CPOS, self.real["charging_export_de"].sub_sources)
+        self.assertEqual(run.germany_export.ALLOWED_CPOS, self.real["charging_export_de"].parts)
+        self.assertEqual({"mob-echs"}, self.real["charging_export_de"].lookup_parts)
         self.assertIs(run.germany_export.with_current_rules, self.real["charging_export_de"].current_rules)
         self.assertIs(run.france.with_current_rules, self.real["qualicharge"].current_rules)
         self.assertEqual(
@@ -1315,13 +1316,21 @@ class GermanSourcesTest(_BuildTest):
         )
 
     def test_licences_and_credits(self):
-        for cpo, part in (("mob-chargecloudgmbh", "chargecloud"), ("mob-enbwag", "enbw"), ("mob-desma", "smatrics")):
+        feeds = run.germany_export.FEEDS
+        published = {f"charging_export_de/{cpo}" for cpo, feed in feeds.items() if not feed.lookup_only}
+        self.assertEqual(published, {key for key in SOURCE_DESCRIPTIONS if key.startswith("charging_export_de/")})
+        for cpo, part in (("mob-enbwag", "enbw"), ("mob-echs", "e_clearing_net")):
             with self.subTest(cpo):
-                export = SOURCE_DESCRIPTIONS[f"charging_export_de/{cpo}"]
-                self.assertEqual(SOURCE_DESCRIPTIONS[f"ocpdb/datex2_{part}"].licence, export.licence)
+                direct = SOURCE_DESCRIPTIONS[f"ocpdb/datex2_{part}"]
+                export = SOURCE_DESCRIPTIONS.get(f"charging_export_de/{cpo}", direct)
+                self.assertEqual(feeds[cpo].licence, direct.licence.name)
+                self.assertEqual(feeds[cpo].licence, export.licence.name)
+                self.assertIn("jeroentrappers/charging", export.credit)
                 self.assertIn("Mobilithek", export.changes)
-                self.assertIn("ODbL-1.0", export.changes)
+                self.assertIn("https://charging.appmire.be, ODbL-1.0", export.changes)
                 self.assertNotIn("Belgian", export.changes)
+        self.assertIn("© the respective charge point operators", direct.changes)
+        self.assertIn("MobiData BW OCPDB", direct.changes)
         register = SOURCE_DESCRIPTIONS["bnetza"]
         self.assertEqual(("Bundesnetzagentur.de", "CC-BY-4.0"), (register.credit, register.licence.name))
         self.assertIn(run.bnetza.PAGE_URL, register.changes)
@@ -1354,10 +1363,12 @@ class GermanSourcesTest(_BuildTest):
         self.assertEqual([], summary.source_warnings)
         self.assertEqual(self.counts(published), self.counts(output))
 
-        (published / "history" / "charging_export_de.json.gz").unlink()
+        (published / "history" / "charging_export_de" / f"{self.CPO}.json.gz").unlink()
         output, summary, _ = self.build("lost", self.german_sources(), now=NOW + DAY, previous_dir=published)
         self.assertEqual([], summary.report.errors)
-        self.assertEqual(["charging_export_de is published, but its history is missing"], summary.source_warnings)
+        self.assertEqual(
+            ["charging_export_de/mob-enbwag is published, but its history is missing"], summary.source_warnings
+        )
         self.assertEqual(self.counts(published), self.counts(output))
 
     def test_export_takes_over_when_ocpdb_has_expired(self):
@@ -1382,6 +1393,172 @@ class GermanSourcesTest(_BuildTest):
             {f"ocpdb/{self.PART}": (4, 0), "charging_export_de/mob-enbwag": (5, 5), "bnetza": (3, 0)},
             self.counts(output),
         )
+
+
+class ExportPartsTest(_BuildTest):
+    """Two providers of the export: one stands in for OCPDB, the other only tells which tariff in OCPDB applies."""
+
+    LADENETZ = "ocpdb/datex2_e_clearing_net"
+    BACKUP, LOOKUP = "charging_export_de/mob-enbwag", "charging_export_de/mob-echs"
+
+    def setUp(self):
+        super().setUp()
+        self.descriptions = dict(SOURCE_DESCRIPTIONS)
+        self.real = {a.name: a for a in run.MAIN_ADAPTERS}
+
+    def chargers(self, key: str, count: int, *prices: str, first: int = 0) -> list[ChargingPoint]:
+        source, _, part = key.partition("/")
+        use = TariffUse.AD_HOC if source == "ocpdb" else TariffUse.UNSTATED
+        return [
+            point(
+                *(tariff(price, use=use) for price in prices),
+                source=source,
+                sub_source=part,
+                evse_id=f"DE*{'EBW' if key == self.BACKUP else 'ABC'}*E{n}",
+                operator=f"DE {n}",
+                latitude=49.1 + n * 0.01,
+                longitude=10.0 if key == self.BACKUP else 9.0,
+            )
+            for n in range(first, first + count)
+        ]
+
+    def sources(self, *, listed: int | None = 30, backup: int = 20, lookup: int | None = 30, price: str = "0.49"):
+        """The number of points of each provider. None for `listed` or `lookup` if the whole source fails."""
+        # The last five have one tariff, so their price does not depend on the export.
+        ladenetz = (
+            None
+            if listed is None
+            else self.chargers(self.LADENETZ, listed - 5, "0.49", "0.69")
+            + self.chargers(self.LADENETZ, 5, "0.49", first=listed - 5)
+        )
+
+        def fetch_ocpdb(_dir: Path, _problems: Counter[str], now: datetime):
+            if ladenetz is None:
+                raise RuntimeError("boom")
+            return {"datex2_e_clearing_net": ladenetz}, now
+
+        def fetch_export(_dir: Path, _problems: Counter[str], now: datetime):
+            if lookup is None:
+                raise RuntimeError("boom")
+            return {
+                "mob-enbwag": self.chargers(self.BACKUP, backup, "0.59"),
+                "mob-echs": self.chargers(self.LOOKUP, lookup, price),
+            }, now
+
+        return {
+            "ocpdb": replace(self.real["ocpdb"], parts=("datex2_e_clearing_net",), fetch=fetch_ocpdb),
+            "charging_export_de": replace(self.real["charging_export_de"], fetch=fetch_export),
+        }
+
+    def counts(self, output: Path) -> dict[str, tuple[int, int]]:
+        return {key: (s["points"], s["pricedPoints"]) for key, s in self.index(output)["sources"].items()}
+
+    def saved(self, output: Path, key: str) -> history.Result:
+        found = history.load(output / "history" / f"{key}.json.gz")
+        assert found is not None
+        return found.good
+
+    def test_the_tariff_is_chosen_and_nothing_of_the_lookup_is_published(self):
+        # Two more points in the export than in OCPDB.
+        output, summary, _ = self.build("first", self.sources(lookup=32))
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual({self.LADENETZ: (30, 30), self.BACKUP: (20, 20)}, self.counts(output))
+        self.assertEqual([], summary.source_warnings)
+        tiles = b"".join(content for path, content in self.files(output).items() if path.startswith(("all/", "fast/")))
+        self.assertNotIn(b"mob-echs", tiles)
+        self.assertNotIn(b"690000", tiles)
+
+    def test_histories_keep_all_tariffs(self):
+        output, _, _ = self.build("first", self.sources())
+        ladenetz = self.saved(output, self.LADENETZ)
+        self.assertEqual({2: 25, 1: 5}, Counter(len(p.tariffs) for p in ladenetz.points))
+        self.assertEqual(5, ladenetz.counts.priced_points)
+        self.assertEqual(30, len(self.saved(output, self.LOOKUP).points))
+        # So another price in the export changes the choice, although OCPDB is not read.
+        output, _, _ = self.build("later", self.sources(price="0.69"), keep=("ocpdb",), previous_dir=output)
+        self.assertEqual((30, 30), self.counts(output)[self.LADENETZ])
+        tiles = b"".join(content for path, content in self.files(output).items() if path.startswith("all/"))
+        self.assertIn(b"690000", tiles)
+
+    def test_the_choice_works_in_both_builds_of_a_day(self):
+        published, _, _ = self.build("published", self.sources(), now=NOW - DAY)
+        first, before, _ = self.build("one", self.sources(), keep=("ocpdb",), previous_dir=published)
+        second, after, _ = self.build("two", self.sources(), keep=("charging_export_de",), previous_dir=first)
+        for output, summary in ((first, before), (second, after)):
+            self.assertEqual((30, 30), self.counts(output)[self.LADENETZ])
+            self.assertEqual(([], []), (summary.source_warnings, summary.missing_sources))
+
+    def test_a_missing_provider_keeps_its_result_while_the_other_is_updated(self):
+        published, _, _ = self.build("published", self.sources(), now=NOW - DAY)
+        output, summary, _ = self.build("no-lookup", self.sources(lookup=0, backup=21), previous_dir=published)
+        self.assertEqual({self.LADENETZ: (30, 30), self.BACKUP: (21, 21)}, self.counts(output))
+        self.assertEqual(NOW - DAY, self.saved(output, self.LOOKUP).run_time)
+        self.assertEqual(NOW, self.saved(output, self.BACKUP).run_time)
+        self.assertEqual(
+            [f"{self.LOOKUP}: new result is empty, using the result of 2026-06-30"], summary.source_warnings
+        )
+
+        output, _, _ = self.build("no-backup", self.sources(backup=0), previous_dir=published)
+        self.assertEqual({self.LADENETZ: (30, 30), self.BACKUP: (20, 20)}, self.counts(output))
+        self.assertEqual(NOW, self.saved(output, self.LOOKUP).run_time)
+
+    def test_an_expired_lookup_leaves_only_the_prices_unknown_that_depend_on_it(self):
+        published, _, _ = self.build("published", self.sources(), now=NOW - 13 * DAY)
+        output, _, _ = self.build("thirteen", self.sources(lookup=None), previous_dir=published)
+        self.assertEqual((30, 30), self.counts(output)[self.LADENETZ])
+        output, summary, _ = self.build("expired", self.sources(lookup=None), now=NOW + 2 * DAY, previous_dir=output)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual((30, 5), self.counts(output)[self.LADENETZ])
+        self.assertEqual(NOW + 2 * DAY, self.saved(output, self.LADENETZ).run_time)
+        self.assertTrue(any("no longer used for choosing prices" in w for w in summary.source_warnings))
+
+    def test_without_any_lookup_the_rest_is_published(self):
+        output, summary, _ = self.build("first", self.sources(lookup=0))
+        self.assertEqual({self.LADENETZ: (30, 5), self.BACKUP: (20, 20)}, self.counts(output))
+        self.assertEqual([self.LOOKUP], summary.missing_sources)
+        self.assertEqual(
+            [f"{self.LOOKUP}: not available for choosing prices, new result is empty"], summary.source_warnings
+        )
+
+    def test_a_lost_history_is_no_drop_of_the_prices_that_were_chosen(self):
+        published, _, _ = self.build("published", self.sources(), now=NOW - DAY)
+        (published / "history" / f"{self.LADENETZ}.json.gz").unlink()
+        output, summary, _ = self.build("lost", self.sources(), previous_dir=published)
+        self.assertEqual((30, 30), self.counts(output)[self.LADENETZ])
+        self.assertEqual([f"{self.LADENETZ} is published, but its history is missing"], summary.source_warnings)
+        with self.assertRaises(PreviousStateError):
+            self.build("lower", self.sources(listed=12), previous_dir=published)
+
+    def test_the_one_history_of_earlier_versions_is_split(self):
+        old = [
+            *self.chargers(self.BACKUP, 20, "0.59"),
+            *(
+                replace(p, sub_source="mob-chargecloudgmbh", evse_id=f"DE*CCL*E{n}", longitude=11.0)
+                for n, p in enumerate(self.chargers(self.BACKUP, 40, "0.55"))
+            ),
+        ]
+        published, _, _ = self.build("published", self.sources(), now=NOW - 2 * DAY)
+        shutil.rmtree(published / "history" / "charging_export_de")
+        result = history.Result(tuple(old), NOW - DAY, NOW - DAY, history.Counts(60, 60))
+        history.save(published / "history" / "charging_export_de.json.gz", history.History(result))
+        output, summary, _ = self.build("failing", self.sources(lookup=None), previous_dir=published)
+        self.assertEqual([], summary.report.errors)
+        # chargecloud is no longer allowed. The lookup is not in the old file.
+        self.assertEqual({self.LADENETZ: (30, 5), self.BACKUP: (20, 20)}, self.counts(output))
+        backup = self.saved(output, self.BACKUP)
+        self.assertEqual((20, NOW - DAY), (len(backup.points), backup.run_time))
+        self.assertFalse((output / "history" / "charging_export_de.json.gz").exists())
+        self.assertEqual([self.LOOKUP], summary.missing_sources)
+
+    def test_the_points_of_the_export_are_split_by_provider(self):
+        points = self.chargers(self.LOOKUP, 2, "0.49")
+        with (
+            patch.object(run.germany_export, "download_files", return_value=(Path("index.json"), [])),
+            patch.object(run.germany_export, "read_points", return_value=iter(points)),
+            patch.object(run.germany_export, "data_time", return_value=NOW),
+        ):
+            parts, _ = self.real["charging_export_de"].fetch(self.root, Counter(), NOW)
+        self.assertEqual({"mob-enbwag": [], "mob-echs": points}, parts)
 
 
 class PatientTest(unittest.TestCase):

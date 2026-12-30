@@ -52,7 +52,7 @@ For each source, on its own, so that the failure of one does not affect another.
 4. `history.choose` with the history and the new result, or without one if reading failed. It returns the points to use, the time of their data, the reason for the log, and the history to save.
 5. `history.save`.
 
-Then with the points of all sources, the preferred source first:
+Then with the points of all sources, the preferred source first, after the prices of Ladenetz were chosen (see [Germany](#germany)):
 
 6. `without_tesla` again, because a result of an earlier run can be older than the rule.
 7. `without_duplicates`: keeps each EVSE ID from the first source that contains it. The points of a result that has expired come after all others, so they hide no point of a less preferred source.
@@ -70,19 +70,29 @@ There are three sources. Where two have the same charger, the first one in this 
 | Source | Content | If it cannot be read |
 |---|---|---|
 | `ocpdb` | [OCPDB of MobiData BW](https://mobidata-bw.de/dataset/e-ladesaulen), 9 data providers, with prices | Each provider keeps its last good result |
-| `charging_export_de` | Backup for chargecloud, EnBW and SMATRICS: the [jeroentrappers/charging export](https://charging.appmire.be), which gets their data from the German access point Mobilithek, with prices | Its last good result is used |
+| `charging_export_de` | Backup for EnBW, with prices, and the choice of the price for e-clearing.net (Ladenetz): the [jeroentrappers/charging export](https://charging.appmire.be), which gets the data from the German access point Mobilithek | Each provider keeps its last good result |
 | `bnetza` | [Charging register of the Bundesnetzagentur](https://www.bundesnetzagentur.de/DE/Fachthemen/ElektrizitaetundGas/E-Mobilitaet/Ladesaeulenkarte/start.html), updated about monthly, without prices | Its last good result is used |
 
 All three are read every day, and the register is always shown, not only when something is missing. What the map shows:
 
 - A charger that OCPDB and the export have is matched by its EVSE ID and published from OCPDB.
 - An entry of the register is published only if no charger of the same speed from another source is within 100 m, with or without a price.
-- While a provider of OCPDB is missing, its last good result is published, with prices for 14 days. After that its chargers have no price, and those of chargecloud, EnBW and SMATRICS that the export has are published from the export, with its prices.
-- Of a provider of OCPDB without any result, the map shows what the export has. Where neither has a charger, the register shows it, without a price.
+- While a provider of OCPDB is missing, its last good result is published, with prices for 14 days. After that its chargers have no price, and those of EnBW that the export has are published from the export, with its prices.
+- Of EnBW without any result from OCPDB, the map shows what the export has. Where neither has a charger, the register shows it, without a price.
+
+**Prices of Ladenetz**: in the feed of e-clearing.net, each charging point refers to one price of its station. OCPDB lists all prices of the station at each point, usually two, and drops the reference. The export follows it. So a point with several tariffs in OCPDB gets the one whose price per kWh, including VAT, equals that of the same EVSE ID in the export, within 0.001 EUR. All fees come from OCPDB. Without a match the price is unknown.
+
+- The provider `mob-echs` of the export is only for this. It is read and has a history like the others, but its points are never published.
+- The choice is made while the sources are combined. The histories keep all tariffs, so it is made anew in each run, also for older results.
+- If the export or this provider is missing, its last good result is used for 14 days. After that the prices that depend on it are unknown. Points with one tariff keep theirs.
+- Not covered: SWM. Its points have other IDs in the export (`CO_1`) than in OCPDB (`DELISECO1`), so their prices stay unknown.
+- Both sources state some fees per minute as 0 although the operator charges them, for example ESWE Versorgung and Stadtwerke Duisburg for long sessions.
+
+Which providers of the export are used is decided in `FEEDS` in `sources/germany_export.py`, with their offers on Mobilithek. A provider whose offer names no licence or may need an approval cannot be entered.
 
 The export does not state all terms of some fees, so those prices are unknown, see `sources/germany_export.py`. It counts as read only if its files match the sizes and checksums in its index and it is at most 3 days old. Of the register, a file that was visibly cut off is not used, a unit listed twice counts once, and entries whose coordinates have no decimal places are left out.
 
-The data of OCPDB consists of 9 parts, one for each data provider. Each part has a last good result of its own, in `history/ocpdb/<provider>.json.gz`, and steps 3 to 5 are done for each part. Earlier versions saved one history of all providers, `history/ocpdb.json.gz`. A provider without a file of its own takes its points from there, with the time of their data and of their run. If only some providers can be read, their new data is used, and each of the others keeps its own last good result, with its own data time and its own 14 days. A provider counts as read only if all its pages arrived. If the tariffs or their assignments to the chargers are not complete, no new German data is used, as prices could be wrong.
+The data of OCPDB consists of 9 parts, one for each data provider, and that of the export of 2. Each part has a last good result of its own, in `history/ocpdb/<provider>.json.gz` or `history/charging_export_de/<provider>.json.gz`, and steps 3 to 5 are done for each part. Earlier versions saved one history of all providers, `history/ocpdb.json.gz` and `history/charging_export_de.json.gz`. A provider without a file of its own takes its points from there, with the time of their data and of their run. If only some providers can be read, their new data is used, and each of the others keeps its own last good result, with its own data time and its own 14 days. A provider of OCPDB counts as read only if all its pages arrived. If the tariffs or their assignments to the chargers are not complete, no new German data is used, as prices could be wrong.
 
 A result that is more than 30% lower than the last good one is not used. Some providers have only a few chargers, so for a German provider a loss of up to 10 sites and 10 points with a price is accepted, whatever its size. A result without any point is never accepted.
 
@@ -104,7 +114,7 @@ Reading OCPDB can take hours, all other sources take a few minutes. So one run o
 
 `--patient` takes a comma-separated list of source names that have a patient way of reading, which are `osm` and `osm_cz`. Such a source, if it is read, waits longer for a busy server, but once the other sources of its dataset are read, only as long as its requests succeed, so it delays the publication of Germany little. `osm_cz` is read after `osm`, so `osm` does not count it among the other sources. A source that starts only when all other sources are read is read as without `--patient`.
 
-`--keep` takes a comma-separated list of source names. A kept source is not downloaded. Its history is used and saved unchanged, its prices expire after 14 days as usual, and the log calls it `kept`. A name that `--sources` leaves out is ignored. `ocpdb` stands for all its providers, here and for `--accept-drop`. A kept source without a history is not in the dataset. It gives no warning, but counts as missing.
+`--keep` takes a comma-separated list of source names. A kept source is not downloaded. Its history is used and saved unchanged, its prices expire after 14 days as usual, and the log calls it `kept`. A name that `--sources` leaves out is ignored. `ocpdb` and `charging_export_de` stand for all their providers, here and for `--accept-drop`. A kept source without a history is not in the dataset. It gives no warning, but counts as missing.
 
 A source is read despite `--keep` if the published index lists it and there is no usable history of it, for example after a change of the fields of the model. Then the rules of the published state apply to it as to any other source. In the daily workflow that happens to Germany, also if it is true for only one of its providers: the first build reads all of Germany, so the other countries wait for it, and there is no second build. The workflow learns this from the output `kept_sources` of the first build.
 
@@ -231,6 +241,7 @@ Where a source leaves something open, a table states how it is read, with the re
 | `_CONFIRMED_PRICES` in `sources/germany.py` | Which prices of Eco-Movement in Germany are used: only those equal to the price that the operator itself publishes for paying without a contract. Where the source is up to 1 ct lower, the price of the operator is published. All others are unknown, also those of ORLEN, whose minimum per session is missing in the source. The price of IONITY is published although its page mentions a blocking fee from 0.10 EUR/min after 60 minutes that the source lacks and that may not apply in Germany; the app says so. The log counts, per operator, the prices that differ from the table, which then needs a new check |
 | `_DOUBTED_PRICES` in `sources/germany.py` | Which operators' prices are unknown in the German sources other than Eco-Movement, among them EWE Go, whose own pages contradict each other |
 | `_ANNOUNCED_CHANGES` in `sources/germany.py` | Which old prices in the German sources other than Eco-Movement end on an announced day: those of Stadtwerke Stuttgart (AC 0.49, DC 0.59) on 2027-01-01. Other amounts from the source are used as usual |
+| `FEEDS` in `sources/germany_export.py` | Which providers of the German export are used, with offer, licence, approval, and whose prices confirm them. `mob-echs` is only for choosing prices |
 | `REGULAR_TARIFFS_IN_USE` in `prices.py` | At which operators the OCPI type `REGULAR` applies without a contract: Fastned in Switzerland (`CH*FAS`). At all others it is not used |
 | `MAX_EUR_PER_FEE` in `prices.py` | Above which amount a fee is taken for an error |
 | `_FURTHER_WORDS` in `tesla.py` | Which words can follow "Tesla" in the name of an operator that is Tesla. Unrelated companies have this name as well |
@@ -246,7 +257,7 @@ python -m unittest
 
 ## Licences
 
-Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` and the files below `amenities/` are two separate databases under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
+Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`, which also decides on prices of e-clearing.net in `ocpdb`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` and the files below `amenities/` are two separate databases under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
 
 [NOTICE.md](NOTICE.md) lists every source with its credit, licence, links and changes. The notice for Switzerland and Liechtenstein is [docs/NOTICE-sfoe.md](docs/NOTICE-sfoe.md), published as `sfoe/NOTICE.md`. The daily workflow publishes these files and `LICENSE-DATA.md` with the data.
 

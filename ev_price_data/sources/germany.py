@@ -72,8 +72,8 @@ ENABLED_SUB_SOURCES: tuple[str, ...] = (
     "datex2_inergia",
     "datex2_taubert",
     "datex2_wirelane",
-    # Single-tariff points are used (net, 19% VAT), except those of the prefixes below; conflicting unrestricted pairs
-    # stay unknown in prices.py because DELETE000101-114 contradicts AC < DC.
+    # Net, 19% VAT. Not used at the prefixes below. Most points have two tariffs without a sign which one applies.
+    # `with_assigned_tariffs` chooses by the operator's feed, never by the current: DELETE000101-114 contradicts AC < DC.
     "datex2_e_clearing_net",
 )
 """Enabled sub-sources in deduplication preference order (first wins).
@@ -95,6 +95,10 @@ point in Germany is lost; points just across the border can pass."""
 _CHUNK = 1 << 20
 _UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
 """Makes the price of a point unknown, whatever other tariffs it has."""
+_ASSIGNED_SUB_SOURCE = "datex2_e_clearing_net"
+"""OCPDB lists all prices of a station at each of its points here, and drops which one the feed assigns to the point."""
+_ASSIGNMENT_TOLERANCE = Decimal("0.001")
+"""In EUR/kWh. The export rounds to four decimal places."""
 _SURCHARGED_E_CLEARING_PREFIXES = ("DEGFX", "DEMBL", "DEMBT", "DEVIA")
 """EVSE ID prefixes where datex2_e_clearing_net is 0.02 EUR/kWh net above datex2_ecomovement.
 
@@ -524,6 +528,67 @@ def with_current_rules(points: Iterable[ChargingPoint], problems: Counter[str]) 
             problems["point: position not in Germany"] += 1
 
 
+def with_assigned_tariffs(
+    points: Iterable[ChargingPoint], lookup: Iterable[ChargingPoint], now: datetime, problems: Counter[str]
+) -> Iterator[ChargingPoint]:
+    """The points, those of `datex2_e_clearing_net` with the tariff that the operator's feed assigns to them.
+
+    `lookup` has the points of that feed as another source gives them, with only the assigned price. It says which
+    of the tariffs that are valid at `now` applies: the one with the same price per kWh including VAT. The tariff itself
+    stays as OCPDB states it, with all its fees. Without a match all tariffs stay, so `price_of` finds no price if they
+    contradict each other. So it does if several match and have different fees.
+    """
+    assigned: dict[str, set[Decimal | None]] = {}
+    for entry in lookup:
+        if entry.matching_id is not None:
+            amounts = {None} if any(t.unsupported for t in entry.tariffs) else _energy_amounts(entry)
+            assigned.setdefault(entry.matching_id, set()).update(amounts)
+    for point in points:
+        competing = _competing_tariffs(point, now)
+        if len(competing) < 2:
+            yield point
+            continue
+        amounts = assigned.get(point.matching_id or "", set())
+        price = next(iter(amounts)) if len(amounts) == 1 else None
+        matching = [] if price is None else [t for t in competing if _has_energy_price(point, t, price)]
+        if price is None:
+            problems["point: several tariffs, no assigned price known"] += 1
+        elif not matching:
+            problems["point: several tariffs, none with the assigned price"] += 1
+        else:
+            problems["point: tariff chosen by the assigned price"] += 1
+            point = replace(point, tariffs=tuple(t for t in point.tariffs if t in matching or t not in competing))
+        yield point
+
+
+def with_first_tariffs(points: Iterable[ChargingPoint], now: datetime) -> Iterator[ChargingPoint]:
+    """The points, with only the first of the tariffs between which `with_assigned_tariffs` chooses.
+
+    Only for counting: a point whose price depends on the choice counts as one with a price.
+    """
+    for point in points:
+        others = _competing_tariffs(point, now)[1:]
+        yield replace(point, tariffs=tuple(t for t in point.tariffs if t not in others)) if others else point
+
+
+def _competing_tariffs(point: ChargingPoint, now: datetime) -> list[RawTariff]:
+    """The tariffs for paying without a contract that are valid at `now`, if OCPDB lost which one applies."""
+    if point.sub_source != _ASSIGNED_SUB_SOURCE or _UNKNOWN_TARIFF in point.tariffs:
+        return []
+    valid = [
+        t
+        for t in point.tariffs
+        if (t.valid_from is None or t.valid_from <= now) and (t.valid_until is None or now < t.valid_until)
+    ]
+    # As in `price_of`, one that is marked as ad hoc goes before one without a mark.
+    return [t for t in valid if t.use is TariffUse.AD_HOC] or [t for t in valid if t.use is TariffUse.UNSTATED]
+
+
+def _has_energy_price(point: ChargingPoint, tariff: RawTariff, price: Decimal) -> bool:
+    amounts = (_with_vat(point, tariff, c) for c in tariff.components if c.kind is ComponentKind.ENERGY)
+    return any(amount is not None and abs(amount - price) <= _ASSIGNMENT_TOLERANCE for amount in amounts)
+
+
 def _read_sub_source(
     sub_source: str,
     paths: Sequence[Path],
@@ -645,7 +710,7 @@ def _with_price_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingP
     if point.sub_source == _CONFIRMED_SUB_SOURCE:
         return _with_confirmed_price(point, problems)
     trusted = True
-    if point.sub_source == "datex2_e_clearing_net" and (issue := _e_clearing_issue(point.evse_id)) is not None:
+    if point.sub_source == _ASSIGNED_SUB_SOURCE and (issue := _e_clearing_issue(point.evse_id)) is not None:
         problems[f"point: e-clearing.net {issue}"] += 1
         trusted = False
     if (doubted := _doubted_operator(point)) is not None:

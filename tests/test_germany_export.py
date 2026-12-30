@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
@@ -11,7 +11,14 @@ from unittest.mock import patch
 from ev_price_data.model import ComponentKind, Current, Tax
 from ev_price_data.prices import price_of
 from ev_price_data.sources import belgium, germany_export
-from ev_price_data.sources.germany_export import data_time, download_files, read_points, with_current_rules
+from ev_price_data.sources.germany_export import (
+    FEEDS,
+    Feed,
+    data_time,
+    download_files,
+    read_points,
+    with_current_rules,
+)
 from ev_price_data.vat import UNLABELLED_PRICES, Reading
 
 NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
@@ -36,7 +43,7 @@ def _tariff(*components, **fields):
 def _record(**overrides):
     base = {
         "id": 1,
-        "cpo_id": "mob-chargecloudgmbh",
+        "cpo_id": "mob-enbwag",
         "country": "DE",
         "evse_uid": "DE*EXA*E100*1",
         "connector_id": "1",
@@ -82,7 +89,7 @@ class GermanyExportTest(unittest.TestCase):
 
     def test_reads_the_fields_of_a_point(self):
         [point] = self.read(_record())
-        self.assertEqual("charging_export_de/mob-chargecloudgmbh", point.source_key)
+        self.assertEqual("charging_export_de/mob-enbwag", point.source_key)
         self.assertEqual(("DE", "Europe/Berlin"), (point.country, point.time_zone))
         self.assertEqual(("Example Charge", "Main Street 1"), (point.operator, point.site_name))
         self.assertEqual(("DE*EXA*E100*1", "DE*EXA"), (point.evse_id, point.party))
@@ -91,17 +98,17 @@ class GermanyExportTest(unittest.TestCase):
     def test_keeps_only_public_points_of_the_allowed_providers_in_germany(self):
         points = self.read(
             _record(evse_uid="DE*EXA*E1"),
-            _record(evse_uid="DE*EXA*E2", cpo_id="mob-enbwag"),
+            _record(evse_uid="DE*EXA*E2", cpo_id="mob-echs"),
             _record(evse_uid="DE*EXA*E3", cpo_id="mob-desma"),
-            _record(evse_uid="DE*EXA*E4", cpo_id="mob-echs"),
+            _record(evse_uid="DE*EXA*E4", cpo_id="mob-chargecloudgmbh"),
             _record(evse_uid="DE*EXA*E5", private=True),
             _record(evse_uid="DE*EXA*E6", lat=48.85, lon=2.35),  # Paris
             _record(evse_uid="DE*EXA*E7", lat=None),
         )
-        self.assertEqual(["DE*EXA*E1", "DE*EXA*E2", "DE*EXA*E3"], [p.evse_id for p in points])
+        self.assertEqual(["DE*EXA*E1", "DE*EXA*E2"], [p.evse_id for p in points])
         self.assertEqual(
             {
-                "point: provider not enabled": 1,
+                "point: provider not enabled": 2,
                 "point: private": 1,
                 "point: position not in Germany": 1,
                 "point: unreadable position": 1,
@@ -127,10 +134,19 @@ class GermanyExportTest(unittest.TestCase):
         [point] = self.read(_record(), _record(connector_id="2", tariff=_tariff(ENERGY | {"price": 0.79})))
         self.assertIsNone(price_of(point, NOW, {}))
 
-    def test_an_evse_id_of_two_providers_counts_for_the_first_only(self):
-        [point] = self.read(_record(), _record(cpo_id="mob-enbwag"))
-        self.assertEqual("mob-chargecloudgmbh", point.sub_source)
-        self.assertEqual(1, self.problems["point: EVSE ID occurs twice"])
+    def test_an_evse_id_of_two_providers_makes_a_point_of_each(self):
+        points = self.read(_record(), _record(cpo_id="mob-echs"), _record(connector_id="2", power_kw=50))
+        self.assertEqual([("mob-enbwag", 50.0), ("mob-echs", 22.0)], [(p.sub_source, p.power_kw) for p in points])
+
+    def test_points_for_looking_up_are_kept_as_read(self):
+        records = (
+            _record(evse_uid="DE*TMO*E1"),
+            _record(evse_uid="DE*EXA*E1", tariff=_tariff(ENERGY, _fee(3))),
+            _record(evse_uid="DE*EXA*E2", lat=48.85, lon=2.35),
+        )
+        points = self.read(*(r | {"cpo_id": "mob-echs"} for r in records))
+        self.assertEqual({}, dict(self.problems))
+        self.assertEqual([Decimal("0.59")] * 3, [p.tariffs[0].components[0].price for p in points])
 
     def test_points_without_evse_id_stay_apart(self):
         self.assertEqual(2, len(self.read(_record(evse_uid=None), _record(evse_uid=None))))
@@ -154,11 +170,6 @@ class GermanyExportTest(unittest.TestCase):
     def test_a_tariff_that_the_export_marks_leaves_the_price_unknown(self):
         [point] = self.read(_record(tariff=_tariff(issue="copied_time_fee")))
         self.assertIsNone(price_of(point, NOW, {}))
-
-    def test_paid_fees_of_operators_with_contradicting_fees_leave_the_price_unknown(self):
-        name = "Stadtwerke Heidelberg Energie GmbH · Main Street 1"
-        self.assertIsNone(self.tariff(ENERGY, _fee(6, after=241), name=name))
-        self.assertIsNotNone(self.tariff(ENERGY, _fee(0), name=name))
 
     def test_doubted_prices_of_other_german_sources_are_unknown_here_too(self):
         self.assertIsNone(self.tariff(evse_uid="DE*TMO*E1"))
@@ -266,6 +277,38 @@ class GermanyExportTest(unittest.TestCase):
         index = self.dir / "index.json"
         index.write_text(json.dumps({"generated_at": "2026-12-25T15:07:01.306Z"}), encoding="utf-8")
         self.assertEqual(datetime(2026, 12, 25, 15, 7, 1, 306000, tzinfo=UTC), data_time(index))
+
+
+class FeedTest(unittest.TestCase):
+    COMPLETE = {
+        "publisher": "Example GmbH",
+        "offer": "1",
+        "licence": "CC0-1.0",
+        "approval_required": False,
+        "approval_required_for_anonymous_access": False,
+        "checked": date(2026, 12, 30),
+        "confirmed_by": ("Example",),
+    }
+
+    def test_a_feed_without_a_complete_entry_cannot_be_enabled(self):
+        self.assertFalse(Feed(**self.COMPLETE).lookup_only)
+        for name, value in self.COMPLETE.items():
+            if value is False:
+                continue
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, name):
+                    Feed(**self.COMPLETE | {name: () if name == "confirmed_by" else None if name == "checked" else ""})
+                with self.assertRaises(TypeError):
+                    Feed(**{key: v for key, v in self.COMPLETE.items() if key != name})
+
+    def test_a_feed_that_may_need_an_approval_cannot_be_enabled(self):
+        for name in ("approval_required", "approval_required_for_anonymous_access"):
+            for value in (True, None):
+                with self.subTest(name, value=value), self.assertRaisesRegex(ValueError, "approval"):
+                    Feed(**self.COMPLETE | {name: value})
+
+    def test_enabled_feeds(self):
+        self.assertEqual({"mob-enbwag": False, "mob-echs": True}, {cpo: f.lookup_only for cpo, f in FEEDS.items()})
 
 
 class ReadingTest(unittest.TestCase):
