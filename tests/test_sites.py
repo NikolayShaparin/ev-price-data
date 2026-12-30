@@ -103,6 +103,11 @@ class BuildSitesTest(unittest.TestCase):
         self.assertEqual(("A", "x"), (site.operator, site.name))
         self.assertEqual("DE*ABC", sites(point(operator="\ud800", party="DE*ABC"))[0].operator)
 
+    def test_broken_characters_in_names(self):
+        [site] = sites(*(point(operator="A", site_name=name) for name in ("H√¥tel", "Hôtel", "Aire")))
+        self.assertEqual("Hôtel", site.name)
+        self.assertIsNone(sites(point(site_name="&nbsp;"))[0].name)
+
     def test_no_negative_zero(self):
         [site] = sites(point(longitude=-0.000001))
         self.assertEqual("0.0", str(site.longitude))

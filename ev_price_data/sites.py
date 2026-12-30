@@ -8,6 +8,7 @@ from decimal import Decimal
 
 from .model import ChargingPoint, Current, PowerClass, Site, Tariff, Window
 from .prices import price_of
+from .text import repaired
 
 
 def build_sites(
@@ -67,7 +68,7 @@ def build_sites(
             country=country,
             time_zone=time_zone,
             operator=text_of(members, _operator),
-            name=text_of(members, lambda p: _text(p.site_name)),
+            name=text_of(members, _name),
             classes=_power_classes(members, tariff_of if has_one_zone else tariff_at_site),
         )
 
@@ -84,6 +85,12 @@ def _applies_always(tariff: Tariff) -> bool:
 
 def _operator(point: ChargingPoint) -> str | None:
     return _text(point.operator) or _text(point.party)
+
+
+def _name(point: ChargingPoint) -> str | None:
+    # The operator is not repaired, because prices and favourites depend on its exact name.
+    name = _text(point.site_name)
+    return None if name is None else _text(repaired(name))
 
 
 def _text(value: str | None) -> str | None:

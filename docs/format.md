@@ -60,7 +60,7 @@ One operator at one position.
 | `country` | string | Country in which the site is located | Never |
 | `timeZone` | string | Time zone of the site | `timeZone` of the file |
 | `operator` | string | Name of the operator, or its code if the source gives no name | Unknown |
-| `name` | string | Name of the site | Unknown |
+| `name` | string | Name of the site. Characters that the source broke are repaired where that is certain; `�` stands for one that is lost in the source | Unknown |
 | `classes` | list of power classes | At least one. The most powerful comes first, those of unknown power last | Never |
 
 ### Power class
