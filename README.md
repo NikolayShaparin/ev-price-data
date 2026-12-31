@@ -243,6 +243,7 @@ Where a source leaves something open, a table states how it is read, with the re
 | `EXCLUDED_SUB_SOURCES` in `vat.py` | Which data providers' prices are not used at all |
 | `VAT_READINGS` in `sources/netherlands.py` | Which Dutch operators' amounts are not read as OCPI defines them |
 | `APP_ONLY` in `sources/finland.py` | Which Finnish operators' prices are not used although they are marked for ad-hoc payment: Aimo Charge (`NO*AIM`), which says that charging takes its app |
+| `PRICE_OF_THE_MOMENT` in `sources/finland.py` | Which Finnish operators' prices are not used because the source states only the one that applies at the moment: Neste (`FI*NES`), which is cheaper at night at many stations |
 | `ONE_PRICE_PER_CURRENT` in `sources/finland.py` | At which Finnish operators a point with the tariff of the other current has an unknown price: Lidl (`FI*LDL`), which has one tariff for AC and one for DC |
 | `UNMARKED_TARIFFS_IN_USE` in `sources/finland.py` | At which Finnish operators a tariff without a type applies without a contract. Empty so far |
 | `VAT_READINGS` in `sources/switzerland.py` | Which Swiss operators' amounts are not read as `tax_included` says |
