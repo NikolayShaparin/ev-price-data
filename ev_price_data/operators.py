@@ -10,7 +10,7 @@ from datetime import date, datetime
 from decimal import Decimal
 
 from . import ocpi
-from .model import ComponentKind, Current, RawTariff, Tax
+from .model import ComponentKind, Current, PriceComponent, RawTariff, Tax
 from .vat import including_vat
 
 _TIME_KINDS = (ComponentKind.CHARGING, ComponentKind.IDLE)
@@ -69,7 +69,7 @@ def tariffs_of_listed_operator(
                 return _unknown("tariff: of another party", problems)
             if tariff.tariff.tax is Tax.GROSS:
                 return _unknown("tariff: states VAT included, unlike the operator's others", problems)
-            read = _as_net(tariff.tariff, operator)
+            read = _as_net(tariff.tariff, operator, country)
             if not _is_published_price(read, operator, country, power_kw, current):
                 return _unknown("tariff: not a published price of the operator", problems)
             found[read] = tariff
@@ -85,14 +85,22 @@ def _unknown(problem: str, problems: Counter[str]) -> tuple[tuple[RawTariff, ...
     return (ocpi.UNKNOWN_TARIFF,), None
 
 
-def _as_net(tariff: RawTariff, operator: Operator) -> RawTariff:
+def _as_net(tariff: RawTariff, operator: Operator, country: str) -> RawTariff:
+    """Prices with a VAT rate of their own already include it, as the price rules know only that of the country."""
+    rate = operator.delayed_time_vat
     components = tuple(
-        replace(c, own_vat_percent=operator.delayed_time_vat)
-        if c.kind in _TIME_KINDS and c.conditions.from_minute > 0
+        replace(c, price=_with_own_vat(c, country, rate), tax=Tax.GROSS, vat_percent=None)
+        if rate is not None and c.kind in _TIME_KINDS and c.conditions.from_minute > 0
         else c
         for c in tariff.components
     )
     return replace(tariff, components=components, tax=Tax.NET)
+
+
+def _with_own_vat(component: PriceComponent, country: str, rate: Decimal) -> Decimal | None:
+    if component.price is None:
+        return None
+    return including_vat(component.price, Tax.NET, component.vat_percent, country, Tax.UNSTATED, rate)
 
 
 def _is_published_price(

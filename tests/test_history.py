@@ -279,6 +279,21 @@ class SaveTest(unittest.TestCase):
         document["fields"]["Conditions"].append("new")
         self.assert_rejected(gzip.compress(json.dumps(document).encode()), "other fields")
 
+    def test_fields_of_the_published_files(self):
+        """Another list makes all published files unreadable, so that for one run no source has an earlier result."""
+        expected = {
+            "ChargingPoint": "source country time_zone latitude longitude sub_source point_id evse_id operator"
+            " party site_name power_kw current updated tariffs",
+            "RawTariff": "currency components tax use valid_from valid_until unsupported",
+            "PriceComponent": "kind price vat_percent conditions tax step_seconds",
+            "Conditions": "days start end valid_from valid_until from_minute until_minute min_power max_power other",
+            "Counts": "sites priced_points",
+            "Drop": "since counts runs",
+        }
+        save(self.path, self.history())
+        written = json.loads(gzip.decompress(self.path.read_bytes()))["fields"]
+        self.assertEqual(expected, {name: " ".join(names) for name, names in written.items()})
+
 
 if __name__ == "__main__":
     unittest.main()
