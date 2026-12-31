@@ -93,8 +93,11 @@ STANDARD_RATES: dict[str, Decimal] = {
     "DE": Decimal(19),
     "FI": Decimal("25.5"),
     "FR": Decimal(20),
+    # A reduced rate for electricity that ends on 2030-12-31. The table has no end dates, so change it then.
+    "IE": Decimal(9),
     "IT": Decimal(22),
     "LI": Decimal("8.1"),
+    "LT": Decimal(21),
     "NL": Decimal(21),
 }
 """Percent by country. Territories with a country code and rate of their own, such as Réunion (RE),
@@ -116,12 +119,18 @@ def reading_of_unlabelled(source: str, sub_source: str | None, party: str | None
 
 
 def including_vat(
-    price: Decimal, tax: Tax, stated_percent: Decimal | None, country: str, unlabelled: Tax
+    price: Decimal,
+    tax: Tax,
+    stated_percent: Decimal | None,
+    country: str,
+    unlabelled: Tax,
+    own_percent: Decimal | None = None,
 ) -> Decimal | None:
     """None if the price including VAT cannot be determined.
 
     `unlabelled` says how to read prices without a label. A stated rate of 0 is usually an empty
-    field, so a net price with it counts as one without a label.
+    field, so a net price with it counts as one without a label. `own_percent` replaces the standard
+    rate of the country for a price that is known to be taxed differently.
     """
     if tax is Tax.NET and stated_percent == 0:
         tax = Tax.UNSTATED
@@ -130,7 +139,7 @@ def including_vat(
         stated_percent = stated_percent or None
     if price == 0 or tax is Tax.GROSS:
         return price
-    standard = STANDARD_RATES.get(country)
+    standard = STANDARD_RATES.get(country) if own_percent is None else own_percent
     if tax is Tax.UNSTATED or standard is None:
         return None
     if stated_percent is not None and not _is_same_rate(stated_percent, standard):

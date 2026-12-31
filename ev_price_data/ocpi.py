@@ -4,13 +4,25 @@ Where sources differ, the difference is a parameter or stays in the adapter.
 """
 
 import math
-from collections.abc import Callable, Mapping
-from dataclasses import replace
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .model import EVERY_DAY, MINUTES_PER_DAY, ComponentKind, Conditions, PriceComponent, TariffUse, Tax
+from .model import (
+    EVERY_DAY,
+    MINUTES_PER_DAY,
+    ChargingPoint,
+    ComponentKind,
+    Conditions,
+    Current,
+    PriceComponent,
+    RawTariff,
+    TariffUse,
+    Tax,
+)
 
 KINDS = {
     "ENERGY": ComponentKind.ENERGY,
@@ -18,6 +30,10 @@ KINDS = {
     "TIME": ComponentKind.CHARGING,
     "PARKING_TIME": ComponentKind.IDLE,
 }
+UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
+"""Makes the price of a point unknown, whatever other tariffs it has."""
+
+_PLAUSIBLE_KW = (1, 2000)
 # Rounding the energy up to the next kWh costs less than one kWh more and is ignored.
 _MAX_ENERGY_STEP_WH = 1000
 _PER_HOUR = (ComponentKind.CHARGING, ComponentKind.IDLE)
@@ -25,6 +41,14 @@ _USES = {"AD_HOC_PAYMENT": TariffUse.AD_HOC, "REGULAR": TariffUse.REGULAR}
 _WEEKDAYS = {
     name: day for day, name in enumerate(("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"))
 }
+
+
+@dataclass(frozen=True)
+class DatedTariff:
+    tariff: RawTariff
+    updated: datetime | None
+    party: str
+    """Country and party code of the owner of the tariff, for example `FI*ABC`."""
 
 
 def number(value: Any) -> Decimal | None:
@@ -36,6 +60,88 @@ def number(value: Any) -> Decimal | None:
     except InvalidOperation:
         return None
     return result if result.is_finite() else None
+
+
+def text(value: Any) -> str | None:
+    """None for a value that is no text or only spaces."""
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def evses_of(location: Any, problems: Counter[str]) -> list[Any]:
+    """The `evses` of the object that states them, none if it cannot be read."""
+    evses = (location.get("evses") or []) if isinstance(location, dict) else None
+    if isinstance(evses, list):
+        return evses
+    problems["location: unreadable"] += 1
+    return []
+
+
+def connectors_of(evse: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [c for c in evse.get("connectors") or [] if isinstance(c, dict)]
+
+
+def is_within(
+    latitude: float, longitude: float, latitudes: tuple[float, float], longitudes: tuple[float, float]
+) -> bool:
+    return latitudes[0] <= latitude <= latitudes[1] and longitudes[0] <= longitude <= longitudes[1]
+
+
+def power_kw(watts: Any) -> float | None:
+    """A stated power in watts as kW. None if it is unreadable or implausible."""
+    stated = number(watts)
+    if stated is None or not _PLAUSIBLE_KW[0] <= stated / 1000 <= _PLAUSIBLE_KW[1]:
+        return None
+    return float(stated) / 1000
+
+
+def current(power_type: Any) -> Current | None:
+    text = str(power_type)
+    return Current.DC if text == "DC" else Current.AC if text.startswith("AC_") else None
+
+
+def strongest(connectors: Iterable[tuple[float | None, Current | None]]) -> tuple[float | None, Current | None]:
+    """Power and current of the strongest connector, because only one connector of a point can be used at a time."""
+    return max(connectors, key=lambda connector: connector[0] or 0, default=(None, None))
+
+
+def newest_per_evse_id(
+    entries: Iterable[tuple[ChargingPoint, datetime | None]], problems: Counter[str]
+) -> list[ChargingPoint]:
+    """The points in their order; of those with the same EVSE ID only the one changed last.
+
+    Each point comes with the time of its last change. One without it counts as the oldest.
+    """
+    points: list[ChargingPoint] = []
+    newest: dict[str, tuple[datetime, int]] = {}
+    for point, updated in entries:
+        if point.matching_id is not None:
+            updated = updated or datetime.min.replace(tzinfo=UTC)
+            previous = newest.get(point.matching_id)
+            if previous is not None:
+                problems["point: EVSE ID occurs twice"] += 1
+            if previous is None or updated > previous[0]:
+                newest[point.matching_id] = updated, len(points)
+        points.append(point)
+    return [p for i, p in enumerate(points) if p.matching_id is None or newest[p.matching_id][1] == i]
+
+
+def common_to_connectors(
+    by_connector: Sequence[Mapping[RawTariff, DatedTariff]],
+) -> Mapping[RawTariff, DatedTariff] | None:
+    """The tariffs of a point. None if its connectors differ in them.
+
+    The price of one connector would be shown for the others as well.
+    """
+    if not by_connector:
+        return {}
+    first = by_connector[0]
+    return None if any(found.keys() != first.keys() for found in by_connector) else first
+
+
+def newest_change(tariffs: Iterable[DatedTariff]) -> datetime | None:
+    """When the newest of the tariffs that can give the price was changed."""
+    times = [t.updated for t in tariffs if t.updated and t.tariff.use in (TariffUse.AD_HOC, TariffUse.UNSTATED)]
+    return max(times, default=None)
 
 
 def moment(text: Any, *, naive_is_utc: bool) -> datetime | None:
@@ -74,6 +180,33 @@ def restrictions_of(element: Mapping[str, Any]) -> dict[str, Any]:
 def is_reservation(restrictions: Mapping[str, Any]) -> bool:
     """Whether an element is the price of a reservation, not of charging."""
     return "reservation" in restrictions
+
+
+def without_reservations(elements: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [e for e in elements if not is_reservation(restrictions_of(e))]
+
+
+def price_components(elements: Iterable[Mapping[str, Any]]) -> list[PriceComponent]:
+    """The components of all elements, in their order. Those of an unknown kind are left to `unsupported_terms`."""
+    return [
+        component(KINDS[price["type"]], price, applies, read_step=step_if_readable)
+        for element in elements
+        for applies in (conditions(restrictions_of(element)),)
+        for price in element["price_components"]
+        if price["type"] in KINDS
+    ]
+
+
+def unsupported_terms(elements: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """For `RawTariff.unsupported`: unknown kinds of prices, and energy billed in large steps."""
+    terms: set[str] = set()
+    for element in elements:
+        for price in element["price_components"]:
+            if price["type"] not in KINDS:
+                terms.add(str(price["type"]))
+            elif price["type"] == "ENERGY" and is_large_energy_step(number(price.get("step_size"))):
+                terms.add("step_size of ENERGY")
+    return frozenset(terms)
 
 
 def conditions(restrictions: Mapping[str, Any]) -> Conditions:

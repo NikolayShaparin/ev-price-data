@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -46,23 +46,14 @@ ONE_PRICE_PER_CURRENT: dict[str, str] = {
 """Operators, by party, with one tariff for AC and another one for DC, with the evidence.
 A point with the tariff that most points of the other current have is probably mixed up, so its price is unknown."""
 
-_PLAUSIBLE_KW = (1, 2000)
 # The source has only chargers in Finland, so a rough area is enough to find wrong positions.
 _LATITUDES = (59.5, 70.2)
 _LONGITUDES = (19.0, 31.7)
 _TAXES = {"YES": Tax.GROSS, "NO": Tax.NET}
-_UNKNOWN_TARIFF = RawTariff("", (PriceComponent(ComponentKind.ENERGY, None),), use=TariffUse.AD_HOC)
-"""Makes the price of a point unknown, whatever other tariffs it has."""
 
 
 class _Skip(Exception):
     """The point cannot be used, for the reason given."""
-
-
-@dataclass(frozen=True)
-class _Tariff:
-    tariff: RawTariff
-    updated: datetime | None
 
 
 type _Key = tuple[str, str, str]
@@ -92,25 +83,24 @@ def read_points(locations: Path, tariffs: Path, problems: Counter[str]) -> Itera
     Points that are left out and tariffs that cannot be used are counted in `problems` by reason.
     """
     by_key = _tariffs(_entries(tariffs, "tariffs"), problems)
-    points: list[ChargingPoint] = []
-    newest: dict[str, tuple[datetime, int]] = {}
-    for feature in _entries(locations, "features"):
-        for evse in _evses(feature, problems):
+    features = _entries(locations, "features")
+    points = ocpi.newest_per_evse_id(_dated_points(features, by_key, problems), problems)
+    yield from _without_mixed_up_tariffs(points, problems)
+
+
+def _dated_points(
+    features: Iterable[Any], tariffs: Mapping[_Key, ocpi.DatedTariff], problems: Counter[str]
+) -> Iterator[tuple[ChargingPoint, datetime | None]]:
+    """Each usable point with the time of the last change of its entry."""
+    for feature in features:
+        properties = feature.get("properties") if isinstance(feature, dict) else None
+        for evse in ocpi.evses_of(properties, problems):
             try:
-                point = _point(feature, evse, by_key, problems)
+                point = _point(feature, evse, tariffs, problems)
             except _Skip as reason:
                 problems[str(reason)] += 1
                 continue
-            if point.matching_id is not None:
-                changed = _moment(evse.get("modifiedAt")) or datetime.min.replace(tzinfo=UTC)
-                previous = newest.get(point.matching_id)
-                if previous is not None:
-                    problems["point: EVSE ID occurs twice"] += 1
-                if previous is None or changed > previous[0]:
-                    newest[point.matching_id] = changed, len(points)
-            points.append(point)
-    kept = [p for i, p in enumerate(points) if p.matching_id is None or newest[p.matching_id][1] == i]
-    yield from _without_mixed_up_tariffs(kept, problems)
+            yield point, _moment(evse.get("modifiedAt"))
 
 
 def _without_mixed_up_tariffs(points: Iterable[ChargingPoint], problems: Counter[str]) -> Iterator[ChargingPoint]:
@@ -125,7 +115,7 @@ def _without_mixed_up_tariffs(points: Iterable[ChargingPoint], problems: Counter
         other = {Current.AC: Current.DC, Current.DC: Current.AC}.get(point.current)
         if point.tariffs and point.tariffs == usual.get((point.party, other)) != usual[point.party, point.current]:
             problems["tariff: that of the other current"] += 1
-            point = replace(point, tariffs=(_UNKNOWN_TARIFF,))
+            point = replace(point, tariffs=(ocpi.UNKNOWN_TARIFF,))
         yield point
 
 
@@ -144,17 +134,8 @@ def _entries(path: Path, name: str) -> list[Any]:
     return entries
 
 
-def _evses(feature: Any, problems: Counter[str]) -> list[Any]:
-    properties = feature.get("properties") if isinstance(feature, dict) else None
-    evses = (properties.get("evses") or []) if isinstance(properties, dict) else None
-    if isinstance(evses, list):
-        return evses
-    problems["location: unreadable"] += 1
-    return []
-
-
 def _point(
-    feature: Mapping[str, Any], evse: Any, tariffs: Mapping[_Key, _Tariff], problems: Counter[str]
+    feature: Mapping[str, Any], evse: Any, tariffs: Mapping[_Key, ocpi.DatedTariff], problems: Counter[str]
 ) -> ChargingPoint:
     if not isinstance(evse, dict):
         raise _Skip("point: unreadable")
@@ -162,12 +143,14 @@ def _point(
     operator = location.get("operator")
     if not isinstance(operator, dict):
         raise _Skip("point: no operator")
-    country_code, party = _text(operator.get("countryCode")), _text(operator.get("partyId"))
+    country_code, party = ocpi.text(operator.get("countryCode")), ocpi.text(operator.get("partyId"))
     if country_code is None or party is None:
         raise _Skip("point: no operator")
     latitude, longitude = _position(feature.get("geometry"))
-    connectors = [c for c in evse.get("connectors") or [] if isinstance(c, dict)]
-    power, current = _power_and_current(connectors)
+    connectors = ocpi.connectors_of(evse)
+    power, current = ocpi.strongest(
+        (ocpi.power_kw(c.get("maxElectricPower")), ocpi.current(c.get("powerType"))) for c in connectors
+    )
     used, updated = _tariffs_of(connectors, (country_code, party), tariffs, problems)
     return ChargingPoint(
         source=SOURCE,
@@ -176,19 +159,15 @@ def _point(
         latitude=latitude,
         longitude=longitude,
         # No `point_id`, as it is only for the live status, which is not requested for this source.
-        evse_id=_text(evse.get("id")),
-        operator=_text((operator.get("details") or {}).get("name")),
+        evse_id=ocpi.text(evse.get("id")),
+        operator=ocpi.text((operator.get("details") or {}).get("name")),
         party=f"{country_code}*{party}",
-        site_name=_text(location.get("name")),
+        site_name=ocpi.text(location.get("name")),
         power_kw=power,
         current=current,
         updated=updated or _moment(evse.get("modifiedAt")),
         tariffs=used,
     )
-
-
-def _text(value: Any) -> str | None:
-    return value.strip() or None if isinstance(value, str) else None
 
 
 def _position(geometry: Any) -> tuple[float, float]:
@@ -197,34 +176,15 @@ def _position(geometry: Any) -> tuple[float, float]:
         longitude, latitude = (float(value) for value in geometry["coordinates"][:2])
     except (KeyError, TypeError, ValueError) as error:
         raise _Skip("point: unreadable position") from error
-    if not (_LATITUDES[0] <= latitude <= _LATITUDES[1] and _LONGITUDES[0] <= longitude <= _LONGITUDES[1]):
+    if not ocpi.is_within(latitude, longitude, _LATITUDES, _LONGITUDES):
         raise _Skip("point: position not in Finland")
     return latitude, longitude
-
-
-def _power_and_current(connectors: Iterable[Mapping[str, Any]]) -> tuple[float | None, Current | None]:
-    """Those of the strongest connector, because only one connector of a point can be used at a time."""
-    options = [(_power(c.get("maxElectricPower")), _current(c.get("powerType"))) for c in connectors]
-    return max(options, key=lambda option: option[0] or 0, default=(None, None))
-
-
-def _power(watts: Any) -> float | None:
-    """In kW."""
-    stated = ocpi.number(watts)
-    if stated is None or not _PLAUSIBLE_KW[0] <= stated / 1000 <= _PLAUSIBLE_KW[1]:
-        return None
-    return float(stated) / 1000
-
-
-def _current(power_type: Any) -> Current | None:
-    text = str(power_type)
-    return Current.DC if text == "DC" else Current.AC if text.startswith("AC_") else None
 
 
 def _tariffs_of(
     connectors: Iterable[Mapping[str, Any]],
     owner: tuple[str, str],
-    tariffs: Mapping[_Key, _Tariff],
+    tariffs: Mapping[_Key, ocpi.DatedTariff],
     problems: Counter[str],
 ) -> tuple[tuple[RawTariff, ...], datetime | None]:
     """The tariffs of a point that can be used, and when the newest ad-hoc one was changed.
@@ -233,9 +193,9 @@ def _tariffs_of(
     The price is unknown if the connectors differ in their tariffs, because it would be shown for the
     wrong one as well.
     """
-    by_connector: list[dict[RawTariff, _Tariff]] = []
+    by_connector: list[dict[RawTariff, ocpi.DatedTariff]] = []
     for connector in connectors:
-        found: dict[RawTariff, _Tariff] = {}
+        found: dict[RawTariff, ocpi.DatedTariff] = {}
         for tariff_id in connector.get("tariffIds") or []:
             tariff = tariffs.get((*owner, str(tariff_id)))
             if tariff is None:
@@ -247,20 +207,15 @@ def _tariffs_of(
             else:
                 found[tariff.tariff] = tariff
         by_connector.append(found)
-    if not by_connector:
-        return (), None
-    first = by_connector[0]
-    if any(found.keys() != first.keys() for found in by_connector):
+    common = ocpi.common_to_connectors(by_connector)
+    if common is None:
         problems["tariff: differs between the connectors of a point"] += 1
-        return (_UNKNOWN_TARIFF,), None
-    times = [
-        t.updated for t in first.values() if t.updated and t.tariff.use in (TariffUse.AD_HOC, TariffUse.UNSTATED)
-    ]
-    return tuple(first), max(times, default=None)
+        return (ocpi.UNKNOWN_TARIFF,), None
+    return tuple(common), ocpi.newest_change(common.values())
 
 
-def _tariffs(entries: Iterable[Any], problems: Counter[str]) -> dict[_Key, _Tariff]:
-    result: dict[_Key, _Tariff] = {}
+def _tariffs(entries: Iterable[Any], problems: Counter[str]) -> dict[_Key, ocpi.DatedTariff]:
+    result: dict[_Key, ocpi.DatedTariff] = {}
     for raw in entries:
         try:
             key = str(raw["countryCode"]), str(raw["partyId"]), str(raw["id"])
@@ -271,24 +226,16 @@ def _tariffs(entries: Iterable[Any], problems: Counter[str]) -> dict[_Key, _Tari
             result[key] = _tariff(raw)
         except (AttributeError, KeyError, TypeError, ValueError):
             problems["tariff: unreadable"] += 1
-            result[key] = _Tariff(_UNKNOWN_TARIFF, None)
+            result[key] = ocpi.DatedTariff(ocpi.UNKNOWN_TARIFF, None, f"{key[0]}*{key[1]}")
     return result
 
 
-def _tariff(raw: Mapping[str, Any]) -> _Tariff:
-    elements = [_as_in_ocpi(element) for element in raw["elements"]]
-    elements = [e for e in elements if not ocpi.is_reservation(ocpi.restrictions_of(e))]
-    components = [
-        ocpi.component(ocpi.KINDS[price["type"]], price, conditions, read_step=ocpi.step_if_readable)
-        for element in elements
-        for conditions in (ocpi.conditions(ocpi.restrictions_of(element)),)
-        for price in element["price_components"]
-        if price["type"] in ocpi.KINDS
-    ]
+def _tariff(raw: Mapping[str, Any]) -> ocpi.DatedTariff:
+    elements = ocpi.without_reservations(_as_in_ocpi(element) for element in raw["elements"])
+    components = ocpi.price_components(elements)
     if (minimum := raw.get("minPrice")) is not None:
         amounts = {"excl_vat": minimum.get("beforeTaxes"), "incl_vat": minimum.get("afterTaxes")}
         components.append(ocpi.minimum_price(amounts, gross_must_exceed_net=True))
-    unsupported = {term for element in elements for price in element["price_components"] for term in _unsupported(price)}
     tariff = RawTariff(
         currency=str(raw.get("currency") or ""),
         components=tuple(components),
@@ -296,9 +243,9 @@ def _tariff(raw: Mapping[str, Any]) -> _Tariff:
         use=ocpi.tariff_use(raw.get("type")),
         valid_from=_limit(raw.get("startDateTime")),
         valid_until=_limit(raw.get("endDateTime")),
-        unsupported=frozenset(unsupported),
+        unsupported=ocpi.unsupported_terms(elements),
     )
-    return _Tariff(tariff, _moment(raw.get("lastUpdated")))
+    return ocpi.DatedTariff(tariff, _moment(raw.get("lastUpdated")), f"{raw['countryCode']}*{raw['partyId']}")
 
 
 def _as_in_ocpi(value: Any) -> Any:
@@ -317,11 +264,3 @@ def _limit(text: Any) -> datetime | None:
 
 def _moment(text: Any) -> datetime | None:
     return ocpi.changed(text, naive_is_utc=True)
-
-
-def _unsupported(price: Mapping[str, Any]) -> list[str]:
-    if price["type"] not in ocpi.KINDS:
-        return [str(price["type"])]
-    if price["type"] == "ENERGY" and ocpi.is_large_energy_step(ocpi.number(price.get("step_size"))):
-        return ["step_size of ENERGY"]
-    return []

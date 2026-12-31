@@ -264,7 +264,7 @@ def _prepare_component(
     conditions = component.conditions
     price = component.price
     if price is not None and price.is_finite() and 0 <= price <= _LARGEST_NUMBER:
-        price = including_vat(price, tax, component.vat_percent, country, unlabelled)
+        price = including_vat(price, tax, component.vat_percent, country, unlabelled, component.own_vat_percent)
     else:
         price = None
     times = _times_of_day(conditions)

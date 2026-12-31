@@ -104,6 +104,9 @@ class PriceComponent:
     """Whether this price includes VAT. None if it is the same as for the whole tariff."""
     step_seconds: int | None = None
     """Prices per minute only: the time is billed in started blocks of this length, in OCPI `step_size`."""
+    own_vat_percent: Decimal | None = None
+    """The VAT rate of this price where it is not the standard rate of the country. Set by an adapter from what it
+    knows about the operator, never from what the source states."""
 
 
 @dataclass(frozen=True)
