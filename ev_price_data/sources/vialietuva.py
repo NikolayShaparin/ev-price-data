@@ -23,6 +23,8 @@ PAGE_URL = "https://ev.vialietuva.lt/en/data-provision"
 LOCATIONS_URL = "https://ev.vialietuva.lt/ocpi/2.3.0/locations"
 TARIFFS_URL = "https://ev.vialietuva.lt/ocpi/2.3.0/tariffs"
 PAGE_SIZE = 1000
+# The server refuses the standard name of Python with status 403.
+_USER_AGENT = "ev-price-data/1.0"
 # Far more than a country of this size can have; a wrong total must not cause endless requests.
 _MAX_LOCATIONS = 100_000
 
@@ -85,11 +87,12 @@ def download_files(directory: Path) -> tuple[list[Path], Path]:
     # to the next page is malformed.
     while offset < total:
         page = directory / f"locations-{offset}.json"
-        total = _total(download(f"{LOCATIONS_URL}?offset={offset}&limit={PAGE_SIZE}", page, compressed=True))
+        url = f"{LOCATIONS_URL}?offset={offset}&limit={PAGE_SIZE}"
+        total = _total(download(url, page, user_agent=_USER_AGENT, compressed=True))
         pages.append(page)
         offset += PAGE_SIZE
     tariffs = directory / "tariffs.json"
-    download(TARIFFS_URL, tariffs, compressed=True)
+    download(TARIFFS_URL, tariffs, user_agent=_USER_AGENT, compressed=True)
     return pages, tariffs
 
 

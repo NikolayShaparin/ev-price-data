@@ -105,7 +105,7 @@ class DownloadTest(VialietuvaTest):
         answers = list(zip(pages, totals, strict=True))
 
         def fake(url: str, target: Path, **options: Any) -> Message:
-            self.assertEqual({"compressed": True}, options)
+            self.assertEqual({"user_agent": "ev-price-data/1.0", "compressed": True}, options)
             self.requests.append(url)
             headers = Message()
             if url == vialietuva.TARIFFS_URL:
