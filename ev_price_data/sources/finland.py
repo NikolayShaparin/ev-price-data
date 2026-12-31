@@ -37,6 +37,15 @@ APP_ONLY: dict[str, str] = {
 }
 """Operators, by party, whose tariffs are not used although they are marked for ad-hoc payment, with the reason."""
 
+PRICE_OF_THE_MOMENT: dict[str, str] = {
+    "FI*NES": (
+        "Neste states its tariffs anew every hour, without the times at which they apply. On 2026-12-31, 18 of 52"
+        " stations had 0.31 in the evening in place of 0.33 to 0.39, and 2 others had become 0.03 and 0.04 dearer."
+    ),
+}
+"""Operators, by party, whose tariffs apply only at the moment of the download, with the evidence.
+They are not used, because a night price would be published for the whole next day."""
+
 ONE_PRICE_PER_CURRENT: dict[str, str] = {
     "FI*LDL": (
         "Lidl has one tariff for AC and one for DC. At 4 of its sites, 3 DC points have the one for AC and 5 AC"
@@ -202,6 +211,8 @@ def _tariffs_of(
                 problems["tariff: ID not in the file"] += 1
             elif "*".join(owner) in APP_ONLY:
                 problems["tariff: of an operator whose prices are only for its app"] += 1
+            elif "*".join(owner) in PRICE_OF_THE_MOMENT:
+                problems["tariff: applies only at the moment of the download"] += 1
             elif tariff.tariff.use is TariffUse.UNSTATED and "*".join(owner) not in UNMARKED_TARIFFS_IN_USE:
                 problems["tariff: not marked for ad-hoc payment"] += 1
             else:

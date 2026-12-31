@@ -259,6 +259,13 @@ class UseTest(FinlandTest):
         self.assertEqual({"tariff: of an operator whose prices are only for its app": 1}, self.problems)
         self.assertEqual({"NO*AIM"}, set(finland.APP_ONLY))
 
+    def test_operator_that_states_only_the_price_of_the_moment(self):
+        with patch.dict(finland.PRICE_OF_THE_MOMENT, {"FI*ABC": "It changes during the day."}):
+            point = self.point(tariff())
+        self.assertEqual(((), "Esimerkki"), (point.tariffs, point.operator))
+        self.assertEqual({"tariff: applies only at the moment of the download": 1}, self.problems)
+        self.assertEqual({"FI*NES"}, set(finland.PRICE_OF_THE_MOMENT))
+
     def test_no_operator_is_listed_yet(self):
         self.assertEqual({}, finland.UNMARKED_TARIFFS_IN_USE)
 
