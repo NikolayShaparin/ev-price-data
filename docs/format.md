@@ -555,4 +555,4 @@ All others belong in the details: `minute` and `charging` with a higher `after` 
 
 **Live status**
 
-`ids` are written as in the source's own live status. Those of the source `sfoe` have the form `country/party/location/uid`; the app uses it to ask for the live status, so it does not change without a new schema version. Before comparing, remove everything except ASCII letters and digits on both sides and ignore case. The number of IDs can be lower than `points`.
+`ids` are written as in the source's own live status. Those of the sources `ocpdb/…` are the IDs that the data provider gave the points (`original_uid` in OCPDB), or OCPDB's own ID (`uid`) where there is none; they need not be EVSE IDs. Such an ID can occur in several sources and more than once in one, so look it up only among the points of the same source. Those of the source `sfoe` have the form `country/party/location/uid`; the app uses it to ask for the live status, so it does not change without a new schema version. Before comparing, remove everything except ASCII letters and digits on both sides and ignore case. The number of IDs can be lower than `points`.

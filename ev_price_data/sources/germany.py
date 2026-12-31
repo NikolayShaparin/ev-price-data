@@ -721,7 +721,8 @@ def _point(
         time_zone="Europe/Berlin",
         latitude=latitude,
         longitude=longitude,
-        point_id=uid,
+        # Not every live status interface of OCPDB states its own `uid`, which the tariff associations use.
+        point_id=_text(evse.get("original_uid")) or uid,
         evse_id=evse_id,
         operator=_text(operator.get("name")),
         party=_party(operator.get("emobility_uid")),

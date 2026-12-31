@@ -12,10 +12,12 @@ from typing import Any
 from unittest.mock import patch
 from urllib.error import HTTPError
 
+from ev_price_data import history
 from ev_price_data.download import DownloadError
 from ev_price_data.duplicates import without_duplicates
 from ev_price_data.model import ChargingPoint, ComponentKind, Current, Tariff, TariffUse, Tax
 from ev_price_data.prices import price_of
+from ev_price_data.sites import build_sites
 from ev_price_data.sources import germany
 from ev_price_data.sources.germany import ENABLED_SUB_SOURCES, download_files, read_points, with_current_rules
 
@@ -84,6 +86,7 @@ def location(
     status: str = "AVAILABLE",
     publish: bool = True,
     country: str = "DEU",
+    original_uid: str | None = None,
     **fields: Any,
 ) -> dict[str, Any]:
     operator: dict[str, Any] = {"name": operator_name}
@@ -103,6 +106,7 @@ def location(
                 "evses": [
                     {
                         "uid": evse_uid,
+                        **({} if original_uid is None else {"original_uid": original_uid}),
                         "evse_id": evse_id,
                         "status": status,
                         "last_updated": CHANGED,
@@ -185,6 +189,110 @@ class GermanyTest(unittest.TestCase):
         result = self.price(point)
         assert result is not None
         self.assertEqual(result.prices[0].price, Decimal("0.5950"))
+
+    def test_point_id_is_that_of_the_data_provider_if_there_is_one(self) -> None:
+        own = "6dc0d39b-0000-4000-8000-000000000001"
+        for original_uid, expected in ((own, own), (None, "1001"), ("", "1001"), (" ", "1001")):
+            with self.subTest(original_uid=original_uid):
+                [point] = self.read(
+                    tariffs=[tariff("1", "datex2_enbw", component(0.5, tax_included=True))],
+                    associations=[association("1", "datex2_enbw", "1001")],
+                    locations={"datex2_enbw": [location("L1", "datex2_enbw", original_uid=original_uid)]},
+                )
+                self.assertEqual(point.point_id, expected)
+                # The associations name the ID of OCPDB.
+                self.assertIsNotNone(self.price(point))
+
+    def test_equal_ids_of_data_providers_keep_points_and_prices_apart(self) -> None:
+        def at(uid: str, source: str) -> dict[str, Any]:
+            return location(f"L{uid}", source, uid, f"DE*ABC*E{uid}", original_uid="own")
+
+        points = self.read(
+            tariffs=[
+                tariff("low", "datex2_enbw", component(0.5, tax_included=True)),
+                tariff("high", "datex2_enbw", component(0.6, tax_included=True)),
+                tariff("low", "datex2_smatrics", component(0.7, tax_included=True)),
+            ],
+            associations=[
+                association("low", "datex2_enbw", "1", "3"),
+                association("high", "datex2_enbw", "2"),
+                association("low", "datex2_smatrics", "4"),
+            ],
+            locations={
+                "datex2_enbw": [at(uid, "datex2_enbw") for uid in ("1", "2", "3")],
+                "datex2_smatrics": [at("4", "datex2_smatrics")],
+            },
+        )
+        self.assertEqual([p.point_id for p in points], ["own"] * 4)
+        deduped = list(without_duplicates(points, self.problems))
+        self.assertEqual(deduped, points)
+        [site] = build_sites(deduped, NOW, {})
+        self.assertEqual(
+            {(c.source_key, c.tariff and c.tariff.prices[0].price, c.points, c.point_ids) for c in site.classes},
+            {
+                ("ocpdb/datex2_enbw", Decimal("0.5"), 2, ("own",)),
+                ("ocpdb/datex2_enbw", Decimal("0.6"), 1, ("own",)),
+                ("ocpdb/datex2_smatrics", Decimal("0.7"), 1, ("own",)),
+            },
+        )
+
+    def test_id_of_the_data_provider_changes_no_other_result(self) -> None:
+        sources = ("datex2_ecomovement", "datex2_e_clearing_net")
+        lookup = [
+            point(
+                raw_tariff("0.69", tax=Tax.UNSTATED),
+                source="charging_export_de",
+                sub_source="mob-echs",
+                evse_id="DE*ABC*E2",
+            )
+        ]
+
+        def combined(with_original_uid: bool) -> list[ChargingPoint]:
+            def at(uid: str, source: str, evse_id: str) -> dict[str, Any]:
+                original_uid = f"own-{evse_id}" if with_original_uid else None
+                return location(
+                    f"L{uid}", source, uid, evse_id, original_uid=original_uid, operator_name="Allego"
+                )
+
+            points = self.read(
+                tariffs=[
+                    tariff("low", source, component(price, tax_included=True))
+                    for source, price in zip(sources, (0.76, 0.49))
+                ]
+                + [tariff("high", sources[1], component(0.69, tax_included=True))],
+                associations=[
+                    association("low", sources[0], "1"),
+                    association("low", sources[1], "2", "3"),
+                    association("high", sources[1], "3"),
+                ],
+                locations={
+                    sources[0]: [at("1", sources[0], "DE*ABC*E1")],
+                    sources[1]: [at("2", sources[1], "DE*ABC*E1"), at("3", sources[1], "DE*ABC*E2")],
+                },
+            )
+            assigned = germany.with_assigned_tariffs(points, lookup, NOW, self.problems)
+            return list(without_duplicates(assigned, self.problems))
+
+        with_ids = combined(True)
+        problems = self.problems
+        without_ids = combined(False)
+        self.assertEqual([p.point_id for p in with_ids], ["own-DE*ABC*E1", "own-DE*ABC*E2"])
+        self.assertEqual([p.point_id for p in without_ids], ["1", "3"])
+        self.assertEqual([replace(p, point_id=None) for p in with_ids], [replace(p, point_id=None) for p in without_ids])
+        self.assertEqual(problems, self.problems)
+        found = [self.price(p) for p in with_ids]
+        self.assertEqual([t and t.prices[0].price for t in found], [Decimal("0.76"), Decimal("0.69")])
+
+    def test_points_of_an_earlier_run_keep_their_id(self) -> None:
+        points = self.read(
+            tariffs=[], associations=[], locations={"datex2_enbw": [location("L1", "datex2_enbw")]}
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "datex2_enbw.json.gz"
+            history.save(path, history.History(history.Result(tuple(points), NOW, NOW, history.Counts(1, 0))))
+            stored = history.load(path)
+        assert stored is not None
+        self.assertEqual([p.point_id for p in with_current_rules(stored.good.points, Counter())], ["1001"])
 
     def test_component_tax_and_fractional_vat_rate(self) -> None:
         [point] = self.read(
