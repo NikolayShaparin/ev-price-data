@@ -325,6 +325,7 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
 | `qualicharge` | The newest date in the source's own files: `date_maj` of a point (a date, taken as midnight in Paris) or the last update of a tariff. Dates after the run do not count. Without a usable date, the time of retrieval |
 | `ndw`, `ocpdb/…`, `sfoe` | Time of retrieval |
 | `charging_export/…`, `charging_export_de/…` | Time at which the export was generated, as it states |
+| `fintraffic` | Time that the source states for its files, the older one of the two |
 | `bnetza` | Day of the last update of the register, as the file or its name states it, at midnight in Germany |
 | `osm`, `osm_cz` | State of OpenStreetMap to which the answer of the server refers, the oldest one of its parts |
 

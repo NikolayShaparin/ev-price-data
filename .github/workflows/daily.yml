@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       accept_drop:
-        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, ocpdb, charging_export_de, charging_export, osm, osm_cz, bnetza, sfoe"
+        description: "Accept a >30% drop, e.g. after rule changes: all, or a comma-separated list of qualicharge, ndw, fintraffic, ocpdb, charging_export_de, charging_export, osm, osm_cz, bnetza, sfoe"
         required: false
         default: ""
         type: string
@@ -160,7 +160,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
         run: |
-          keep=qualicharge,ndw,charging_export_de,charging_export,bnetza,sfoe
+          keep=qualicharge,ndw,fintraffic,charging_export_de,charging_export,bnetza,sfoe
           patient=
           for source in osm osm_cz; do
             case " $FAILED " in

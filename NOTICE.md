@@ -24,6 +24,19 @@ Changes: Converted to another format and combined with other sources. Prices wer
 
 Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out.
 
+## Finland
+
+Source: Fintraffic / digitraffic.fi, licence CC BY 4.0. [Terms](https://www.digitraffic.fi/en/terms-of-service/).
+
+### Fintraffic (Finland)
+
+- Key in `index.json`: `fintraffic`
+- Credit: Fintraffic / digitraffic.fi
+- Licence: [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
+- Source: <https://www.digitraffic.fi/en/road-traffic/afir/>
+
+Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out. Only tariffs that the source marks for ad-hoc payment are used.
+
 ## Germany: OCPDB of MobiData BW
 
 MobiData BW provides this data under the [Data licence Germany – attribution – version 2.0](https://www.govdata.de/dl-de/by-2-0). Each provider also has the licence stated below. The changes apply to all providers that state none of their own.

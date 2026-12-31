@@ -63,6 +63,7 @@ from .sources import (
     belgium,
     bnetza,
     czechia,
+    finland,
     france,
     germany,
     germany_export,
@@ -133,6 +134,7 @@ _MOBIDATA_CHANGES = (
     " https://www.govdata.de/dl-de/by-2-0)."
 )
 _CORRECTED = " Some prices were corrected or completed from those that the operator publishes."
+_FI_CHANGES = CHANGES + " Only tariffs that the source marks for ad-hoc payment are used."
 _BE_EXPORT_CHANGES = (
     CHANGES
     + " Derived from open EV charging data published via the Belgian National Access Point"
@@ -170,6 +172,13 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         credit="NDW / DOT-NL",
         licence=CC0_1,
         url="https://docs.ndw.nu/algemeen/data-gebruiksvoorwaarden/",
+    ),
+    finland.SOURCE: SourceDescription(
+        name="Fintraffic (Finland)",
+        credit="Fintraffic / digitraffic.fi",
+        licence=CC_BY_4,
+        changes=_FI_CHANGES,
+        url=finland.PAGE_URL,
     ),
     "ocpdb/datex2_ecomovement": SourceDescription(
         name="Eco-Movement via OCPDB (Germany)",
@@ -353,6 +362,12 @@ def _fetch_netherlands(directory: Path, problems: Counter[str], now: datetime) -
     return list(netherlands.read_points(locations_file, tariffs_file, problems)), now
 
 
+def _fetch_finland(directory: Path, problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
+    locations_file, tariffs_file = finland.download_files(directory)
+    points = list(finland.read_points(locations_file, tariffs_file, problems))
+    return points, finland.data_time(locations_file, tariffs_file)
+
+
 def _fetch_germany(directory: Path, problems: Counter[str], now: datetime) -> _Read:
     tariffs_pages, association_pages, location_pages = germany.download_files(directory)
     parts: dict[str, list[ChargingPoint] | Exception] = {}
@@ -408,6 +423,7 @@ def _fetch_switzerland(directory: Path, problems: Counter[str], now: datetime) -
 MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     SourceAdapter("qualicharge", _fetch_france, current_rules=france.with_current_rules),
     SourceAdapter("ndw", _fetch_netherlands),
+    SourceAdapter(finland.SOURCE, _fetch_finland),
     SourceAdapter(
         "ocpdb",
         _fetch_germany,

@@ -1356,6 +1356,49 @@ class GermanSourcesTest(_BuildTest):
             self.assertEqual(([], dated), run._fetch_france(self.root, Counter(), NOW))
         data_time.assert_called_once_with(*files, NOW)
 
+    def test_finland(self):
+        description = SOURCE_DESCRIPTIONS["fintraffic"]
+        self.assertEqual("Fintraffic / digitraffic.fi", description.credit)
+        self.assertEqual("CC-BY-4.0", description.licence.name)
+        self.assertIn("marks for ad-hoc payment", description.changes)
+        files = Path("locations.json"), Path("tariffs.json")
+        dated = datetime(2026, 6, 30, tzinfo=UTC)
+        with (
+            patch.object(run.finland, "download_files", return_value=files),
+            patch.object(run.finland, "read_points", return_value=iter(())),
+            patch.object(run.finland, "data_time", return_value=dated) as data_time,
+        ):
+            self.assertEqual(([], dated), self.real["fintraffic"].fetch(self.root, Counter(), NOW))
+        data_time.assert_called_once_with(*files)
+
+    def test_finland_failing_affects_no_other_country(self):
+        def sources(price: str, finland_fails: bool) -> dict[str, SourceAdapter]:
+            finnish = point(
+                tariff("0.49", use=TariffUse.AD_HOC),
+                source="fintraffic",
+                country="FI",
+                time_zone="Europe/Helsinki",
+                evse_id="FI*EXA*E1",
+                latitude=60.17,
+                longitude=24.94,
+            )
+            dutch = point(tariff(price), source="ndw", country="NL", latitude=52.09, longitude=5.12)
+            fetch = (_failing_adapter("fintraffic") if finland_fails else _adapter("fintraffic", [finnish])).fetch
+            return {
+                "ndw": replace(self.real["ndw"], fetch=_adapter("ndw", [dutch]).fetch),
+                "fintraffic": replace(self.real["fintraffic"], fetch=fetch),
+            }
+
+        before, _, _ = self.build("before", sources("0.49", False))
+        after, summary, _ = self.build("after", sources("0.59", True), previous_dir=before)
+        self.assertEqual([], summary.report.errors)
+        self.assertEqual([], summary.missing_sources)
+        self.assertEqual({"ndw": "new result", "fintraffic": "source failed"}, summary.source_reasons)
+        self.assertEqual({"ndw": (1, 1), "fintraffic": (1, 1)}, self.counts(after))
+        tiles = "".join(f.read_text("utf-8") for f in (after / "all").rglob("*.json"))
+        self.assertIn("590000", tiles)
+        self.assertIn("490000", tiles)
+
     def test_export_gives_way_to_ocpdb(self):
         published = self.second_build()
         # The index now lists only one of the ten chargers of the export.

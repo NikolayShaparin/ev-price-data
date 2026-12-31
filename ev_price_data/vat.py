@@ -91,6 +91,7 @@ STANDARD_RATES: dict[str, Decimal] = {
     "BE": Decimal(21),
     "CH": Decimal("8.1"),
     "DE": Decimal(19),
+    "FI": Decimal("25.5"),
     "FR": Decimal(20),
     "IT": Decimal(22),
     "LI": Decimal("8.1"),
