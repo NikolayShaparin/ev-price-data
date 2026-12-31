@@ -7,7 +7,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, tzinfo
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -155,6 +155,18 @@ def moment(text: Any, *, naive_is_utc: bool) -> datetime | None:
     return result.replace(tzinfo=UTC) if naive_is_utc else None
 
 
+def local_moment(text: Any, zone: tzinfo) -> datetime | None:
+    """For a source that means its local time by a time without time zone. In UTC, None if unreadable.
+
+    A time that occurs twice when the clocks are turned back counts as the first one.
+    """
+    try:
+        result = datetime.fromisoformat(text)
+        return (result if result.tzinfo else result.replace(tzinfo=zone)).astimezone(UTC)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def is_placeholder(moment: date) -> bool:
     """Whether a source states it in place of a time that it does not know, as NDW does with 0001-01-01."""
     return moment.year == 1
@@ -274,6 +286,14 @@ def minimum_price(stated: Mapping[str, Any], *, gross_must_exceed_net: bool) -> 
     if gross is not None and (not gross_must_exceed_net or gross == 0 or net is None or gross > net):
         return PriceComponent(ComponentKind.MINIMUM, gross, tax=Tax.GROSS)
     return PriceComponent(ComponentKind.MINIMUM, net, tax=Tax.NET)
+
+
+def minimum_amount(amount: Any) -> PriceComponent:
+    """`min_price` as a single number, with or without VAT like the other prices of its tariff.
+
+    An unreadable amount makes the price unknown.
+    """
+    return PriceComponent(ComponentKind.MINIMUM, number(amount))
 
 
 def _days(names: list[str]) -> frozenset[int]:
