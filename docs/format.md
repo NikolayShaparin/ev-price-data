@@ -326,6 +326,7 @@ The key is `<source>`, or `<source>/<part>` for a source that collects the data 
 | `ndw`, `ocpdb/…`, `sfoe` | Time of retrieval |
 | `charging_export/…`, `charging_export_de/…` | Time at which the export was generated, as it states |
 | `fintraffic` | Time that the source states for its files, the older one of the two |
+| `tii`, `vialietuva` | The newest `last_updated` of any entry in the source's files, as they state no time of their own. For `vialietuva`, dates more than a day after the run do not count |
 | `bnetza` | Day of the last update of the register, as the file or its name states it, at midnight in Germany |
 | `osm`, `osm_cz` | State of OpenStreetMap to which the answer of the server refers, the oldest one of its parts |
 

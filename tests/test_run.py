@@ -1399,6 +1399,72 @@ class GermanSourcesTest(_BuildTest):
         self.assertIn("590000", tiles)
         self.assertIn("490000", tiles)
 
+    def assert_listed_source(self, description: SourceDescription, credit: str) -> None:
+        self.assertEqual(credit, description.credit)
+        self.assertEqual("CC-BY-4.0", description.licence.name)
+        self.assertIn("Prices were converted to include VAT", description.changes)
+        self.assertIn("Only operators whose prices were compared", description.changes)
+
+    def test_ireland(self):
+        self.assert_listed_source(SOURCE_DESCRIPTIONS["tii"], "Transport Infrastructure Ireland (TII), data.gov.ie")
+        files = Path("locations.json"), Path("tariffs.json")
+        dated = datetime(2026, 6, 30, tzinfo=UTC)
+        with (
+            patch.object(run.tii, "download_files", return_value=files),
+            patch.object(run.tii, "read_points", return_value=iter(())),
+            patch.object(run.tii, "data_time", return_value=dated) as data_time,
+        ):
+            self.assertEqual(([], dated), self.real["tii"].fetch(self.root, Counter(), NOW))
+        data_time.assert_called_once_with(*files)
+
+    def test_lithuania(self):
+        self.assert_listed_source(SOURCE_DESCRIPTIONS["vialietuva"], "AB Via Lietuva, ev.vialietuva.lt")
+        files = [Path("locations-0.json")], Path("tariffs.json")
+        dated = datetime(2026, 6, 30, tzinfo=UTC)
+        with (
+            patch.object(run.vialietuva, "download_files", return_value=files),
+            patch.object(run.vialietuva, "read_points", return_value=iter(())),
+            patch.object(run.vialietuva, "data_time", return_value=dated) as data_time,
+        ):
+            self.assertEqual(([], dated), self.real["vialietuva"].fetch(self.root, Counter(), NOW))
+        data_time.assert_called_once_with(*files, NOW)
+
+    def test_a_failing_source_of_ireland_or_lithuania_affects_no_other_country(self):
+        places = {
+            "ndw": ("NL", "Europe/Amsterdam", 52.09, 5.12),
+            "tii": ("IE", "Europe/Dublin", 53.35, -6.26),
+            "vialietuva": ("LT", "Europe/Vilnius", 54.69, 25.28),
+        }
+
+        def sources(price: str, failing: str | None) -> dict[str, SourceAdapter]:
+            adapters = {}
+            for name, (country, time_zone, latitude, longitude) in places.items():
+                charger = point(
+                    tariff(price),
+                    source=name,
+                    country=country,
+                    time_zone=time_zone,
+                    latitude=latitude,
+                    longitude=longitude,
+                )
+                fetch = (_failing_adapter(name) if name == failing else _adapter(name, [charger])).fetch
+                adapters[name] = replace(self.real[name], fetch=fetch)
+            return adapters
+
+        before, _, _ = self.build("before", sources("0.49", None))
+        for failing in ("tii", "vialietuva"):
+            with self.subTest(failing):
+                after, summary, _ = self.build(f"after-{failing}", sources("0.59", failing), previous_dir=before)
+                self.assertEqual([], summary.report.errors)
+                self.assertEqual([], summary.missing_sources)
+                expected = {name: "source failed" if name == failing else "new result" for name in places}
+                self.assertEqual(expected, summary.source_reasons)
+                self.assertEqual({name: (1, 1) for name in places}, self.counts(after))
+                tiles = "".join(f.read_text("utf-8") for f in (after / "all").rglob("*.json"))
+                # Only the failed source still has its old price.
+                self.assertEqual(1, tiles.count("490000"))
+                self.assertEqual(2, tiles.count("590000"))
+
     def test_export_gives_way_to_ocpdb(self):
         published = self.second_build()
         # The index now lists only one of the ten chargers of the export.

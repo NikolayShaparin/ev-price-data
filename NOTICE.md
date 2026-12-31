@@ -37,6 +37,32 @@ Source: Fintraffic / digitraffic.fi, licence CC BY 4.0. [Terms](https://www.digi
 
 Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out. Only tariffs that the source marks for ad-hoc payment are used.
 
+## Ireland
+
+Source: Transport Infrastructure Ireland (TII), data.gov.ie, licence CC BY 4.0. [Terms](https://data.gov.ie/dataset/dxp-ocpi-api-service-ev-charging-infrastructure-data).
+
+### TII (Ireland)
+
+- Key in `index.json`: `tii`
+- Credit: Transport Infrastructure Ireland (TII), data.gov.ie
+- Licence: [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
+- Source: <https://data.gov.ie/dataset/dxp-ocpi-api-service-ev-charging-infrastructure-data>
+
+Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out. Only operators whose prices were compared with published ones have a price.
+
+## Lithuania
+
+Source: AB Via Lietuva, ev.vialietuva.lt, licence CC BY 4.0. [Terms](https://ev.vialietuva.lt/en/data-provision).
+
+### Via Lietuva (Lithuania)
+
+- Key in `index.json`: `vialietuva`
+- Credit: AB Via Lietuva, ev.vialietuva.lt
+- Licence: [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/)
+- Source: <https://ev.vialietuva.lt/en/data-provision>
+
+Changes: Converted to another format and combined with other sources. Prices were converted to include VAT; unclear prices, duplicates and Tesla sites were left out. Only operators whose prices were compared with published ones have a price.
+
 ## Germany: OCPDB of MobiData BW
 
 MobiData BW provides this data under the [Data licence Germany – attribution – version 2.0](https://www.govdata.de/dl-de/by-2-0). Each provider also has the licence stated below. The changes apply to all providers that state none of their own.

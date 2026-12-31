@@ -71,6 +71,8 @@ from .sources import (
     netherlands,
     openstreetmap,
     switzerland,
+    tii,
+    vialietuva,
 )
 from .tesla import without_tesla
 
@@ -135,6 +137,7 @@ _MOBIDATA_CHANGES = (
 )
 _CORRECTED = " Some prices were corrected or completed from those that the operator publishes."
 _FI_CHANGES = CHANGES + " Only tariffs that the source marks for ad-hoc payment are used."
+_LISTED_CHANGES = CHANGES + " Only operators whose prices were compared with published ones have a price."
 _BE_EXPORT_CHANGES = (
     CHANGES
     + " Derived from open EV charging data published via the Belgian National Access Point"
@@ -179,6 +182,20 @@ SOURCE_DESCRIPTIONS: dict[str, SourceDescription] = {
         licence=CC_BY_4,
         changes=_FI_CHANGES,
         url=finland.PAGE_URL,
+    ),
+    tii.SOURCE: SourceDescription(
+        name="TII (Ireland)",
+        credit="Transport Infrastructure Ireland (TII), data.gov.ie",
+        licence=CC_BY_4,
+        changes=_LISTED_CHANGES,
+        url=tii.PAGE_URL,
+    ),
+    vialietuva.SOURCE: SourceDescription(
+        name="Via Lietuva (Lithuania)",
+        credit="AB Via Lietuva, ev.vialietuva.lt",
+        licence=CC_BY_4,
+        changes=_LISTED_CHANGES,
+        url=vialietuva.PAGE_URL,
     ),
     "ocpdb/datex2_ecomovement": SourceDescription(
         name="Eco-Movement via OCPDB (Germany)",
@@ -368,6 +385,18 @@ def _fetch_finland(directory: Path, problems: Counter[str], _now: datetime) -> t
     return points, finland.data_time(locations_file, tariffs_file)
 
 
+def _fetch_ireland(directory: Path, problems: Counter[str], _now: datetime) -> tuple[list[ChargingPoint], datetime]:
+    locations_file, tariffs_file = tii.download_files(directory)
+    points = list(tii.read_points(locations_file, tariffs_file, problems))
+    return points, tii.data_time(locations_file, tariffs_file)
+
+
+def _fetch_lithuania(directory: Path, problems: Counter[str], now: datetime) -> tuple[list[ChargingPoint], datetime]:
+    location_pages, tariffs_file = vialietuva.download_files(directory)
+    points = list(vialietuva.read_points(location_pages, tariffs_file, problems))
+    return points, vialietuva.data_time(location_pages, tariffs_file, now)
+
+
 def _fetch_germany(directory: Path, problems: Counter[str], now: datetime) -> _Read:
     tariffs_pages, association_pages, location_pages = germany.download_files(directory)
     parts: dict[str, list[ChargingPoint] | Exception] = {}
@@ -424,6 +453,8 @@ MAIN_ADAPTERS: tuple[SourceAdapter, ...] = (
     SourceAdapter("qualicharge", _fetch_france, current_rules=france.with_current_rules),
     SourceAdapter("ndw", _fetch_netherlands),
     SourceAdapter(finland.SOURCE, _fetch_finland),
+    SourceAdapter(tii.SOURCE, _fetch_ireland),
+    SourceAdapter(vialietuva.SOURCE, _fetch_lithuania),
     SourceAdapter(
         "ocpdb",
         _fetch_germany,

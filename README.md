@@ -8,7 +8,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 - A separate file, `amenities.json`, lists [places near Tesla Superchargers](#places-near-tesla-superchargers) from OpenStreetMap, without prices.
 - The files below `amenities/` list [places near the DC chargers of other operators](#places-near-other-dc-chargers), by map area and also from OpenStreetMap.
 
-**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Finland, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL), Italy and Czechia (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, the builder and workflow for the live status of France, the collectors and weekly workflow for the places near Tesla Superchargers and near other DC chargers exist.
+**Status**: the site model, price rules, file writer, safeguards, exchange-rate loader, adapters for France, the Netherlands, Finland, Ireland, Lithuania, Germany (OCPDB, a backup export and the federal register), Belgium, Switzerland (separate dataset outside ODbL), Italy and Czechia (locations only via OpenStreetMap), daily runner, GitHub Pages workflow, the builder and workflow for the live status of France, the collectors and weekly workflow for the places near Tesla Superchargers and near other DC chargers exist.
 
 ## Layout
 
@@ -18,6 +18,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/prices.py` | Price rules |
 | `ev_price_data/vat.py` | VAT rates, and how to read prices that state neither gross nor net |
 | `ev_price_data/ocpi.py` | Shared OCPI parsing helpers |
+| `ev_price_data/operators.py` | Prices only from a list of operators, for Ireland and Lithuania |
 | `ev_price_data/sites.py` | Combines charging points into sites |
 | `ev_price_data/tesla.py` | Removes the points operated by Tesla |
 | `ev_price_data/duplicates.py` | Makes sure that a charger from several sources is published once |
@@ -29,7 +30,7 @@ Turns public data about charging stations into a dataset of ad-hoc prices, i.e. 
 | `ev_price_data/exchange_rates.py` | Loads ECB daily exchange rates |
 | `ev_price_data/run.py` | Runs the complete daily pipeline for the ODbL and SFOE datasets |
 | `ev_price_data/progress.py` | Log lines, the summary table, and the check run that shows the progress |
-| `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `finland`, `germany`, `germany_export`, `bnetza`, `belgium`, `switzerland`, `italy`, `czechia`), the shared reader of OpenStreetMap, and the outline of Germany |
+| `ev_price_data/sources/` | One adapter per source (`france`, `netherlands`, `finland`, `tii`, `vialietuva`, `germany`, `germany_export`, `bnetza`, `belgium`, `switzerland`, `italy`, `czechia`), the shared reader of OpenStreetMap, and the outline of Germany |
 | `ev_price_data/status_fr.py` | Builds the live status of the chargers in France |
 | `ev_price_data/amenities.py` | Collects the places near Tesla Superchargers |
 | `ev_price_data/dc_positions.py` | Finds the positions of the ad-hoc chargers with DC |
@@ -105,6 +106,22 @@ A result that is more than 30% lower than the last good one is not used. Some pr
 - A price that depends on the power while charging is unknown.
 - The IDs of the points are not published, because no live status is requested with them.
 
+## Ireland and Lithuania
+
+| Source | Country | Content |
+|---|---|---|
+| `tii` | Ireland | [National access point of Transport Infrastructure Ireland](https://data.gov.ie/dataset/dxp-ocpi-api-service-ev-charging-infrastructure-data): chargers and tariffs of all operators, read without a key |
+| `vialietuva` | Lithuania | [National access point of AB Via Lietuva](https://ev.vialietuva.lt/en/data-provision): the same, with the locations in pages |
+
+The tariffs have no mark for paying without a contract. So a point has a price only if all of this is true:
+
+- Its operator is in `OPERATORS` of the source, which names the evidence, its date and the lowest published price per kWh for AC and DC.
+- All its tariffs belong to this operator, and its connectors have the same ones.
+- No tariff states that VAT is included, as the amounts of the listed operators are read as net. 9% are added in Ireland (23% to IONITY's blocking fee), 21% in Lithuania.
+- No price per kWh, with VAT and rounded to cents, is below the lowest one. For Eleport, only the amounts that its page lists count.
+
+All other chargers are in the dataset without a price. The IDs of the points are not published, because no live status is requested with them. If a page of the Lithuanian locations cannot be read, the whole source counts as failed.
+
 ## Italy and Czechia
 
 | Source | Countries | Content |
@@ -119,7 +136,7 @@ Czechia is shown as locations only: no price is read, also where OpenStreetMap s
 Reading OCPDB can take hours, all other sources take a few minutes. So one run of the daily workflow usually builds and publishes twice:
 
 1. `--keep ocpdb`: everything except OCPDB is read and published, also the German export and register. Each provider of OCPDB keeps the data of its last good result, with its data time. Before the first publication there is none, so until the second publication Germany is shown from the export and the register.
-2. `--keep qualicharge,ndw,fintraffic,charging_export_de,charging_export,osm,osm_cz,bnetza,sfoe`: only OCPDB is read. Everything else is taken from the first publication, which this build reads with `--previous-dir`. If the first build could not read Italy or Czechia, `osm` or `osm_cz` is left out of `--keep` and named with `--patient`, so this build reads it again. The workflow learns this from the output `failed_sources` of the first build, which names the sources that failed, also those whose history stands in. No other source is read again.
+2. `--keep qualicharge,ndw,fintraffic,tii,vialietuva,charging_export_de,charging_export,osm,osm_cz,bnetza,sfoe`: only OCPDB is read. Everything else is taken from the first publication, which this build reads with `--previous-dir`. If the first build could not read Italy or Czechia, `osm` or `osm_cz` is left out of `--keep` and named with `--patient`, so this build reads it again. The workflow learns this from the output `failed_sources` of the first build, which names the sources that failed, also those whose history stands in. No other source is read again.
 
 `--patient` takes a comma-separated list of source names that have a patient way of reading, which are `osm` and `osm_cz`. Such a source, if it is read, waits longer for a busy server, but once the other sources of its dataset are read, only as long as its requests succeed, so it delays the publication of Germany little. `osm_cz` is read after `osm`, so `osm` does not count it among the other sources. A source that starts only when all other sources are read is read as without `--patient`.
 
@@ -245,6 +262,7 @@ Where a source leaves something open, a table states how it is read, with the re
 | `APP_ONLY` in `sources/finland.py` | Which Finnish operators' prices are not used although they are marked for ad-hoc payment: Aimo Charge (`NO*AIM`), which says that charging takes its app |
 | `ONE_PRICE_PER_CURRENT` in `sources/finland.py` | At which Finnish operators a point with the tariff of the other current has an unknown price: Lidl (`FI*LDL`), which has one tariff for AC and one for DC |
 | `UNMARKED_TARIFFS_IN_USE` in `sources/finland.py` | At which Finnish operators a tariff without a type applies without a contract. Empty so far |
+| `OPERATORS` in `sources/tii.py` and `sources/vialietuva.py` | Which Irish and Lithuanian operators' prices are used, and the lowest price that each of them publishes |
 | `VAT_READINGS` in `sources/switzerland.py` | Which Swiss operators' amounts are not read as `tax_included` says |
 | `_END_DATE_INCLUDED` in `sources/netherlands.py` | Which Dutch operators mean the last day of a price by its end date, not the first day without it: Vattenfall InCharge (`NUO`) |
 | `APPROXIMATE_PRICES` in `prices.py` | Whose prices are published as approximate: Vattenfall InCharge (`NL*NUO`, price of its charging card) and E-Flux by Road (`NL*EFL`, probably with a roaming surcharge) |
@@ -269,7 +287,7 @@ python -m unittest
 
 ## Licences
 
-Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`, which also decides on prices of e-clearing.net in `ocpdb`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data for Finland, `fintraffic`, is that of Fintraffic / digitraffic.fi (CC BY 4.0). The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` and the files below `amenities/` are two separate databases under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
+Code: [MIT](LICENSE). Dataset: [ODbL 1.0](LICENSE-DATA.md), with the credits of its sources, which `index.json` lists. For Germany these include the data providers and MobiData BW for `ocpdb`; the data providers, Mobilithek and jeroentrappers/charging (ODbL 1.0) for `charging_export_de`, which also decides on prices of e-clearing.net in `ocpdb`; and "Bundesnetzagentur.de" (CC BY 4.0) for `bnetza`. The data for Finland, `fintraffic`, is that of Fintraffic / digitraffic.fi (CC BY 4.0). The data for Ireland, `tii`, is that of Transport Infrastructure Ireland (TII), data.gov.ie, and that for Lithuania, `vialietuva`, of AB Via Lietuva, ev.vialietuva.lt (both CC BY 4.0). The data of `osm` and `osm_cz` is that of the OpenStreetMap contributors (ODbL 1.0). `amenities.json` and the files below `amenities/` are two separate databases under ODbL 1.0, © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The Swiss data in `sfoe/` is not under ODbL, and CC BY 4.0 records stay under CC BY 4.0; see [LICENSE-DATA.md](LICENSE-DATA.md).
 
 [NOTICE.md](NOTICE.md) lists every source with its credit, licence, links and changes. The notice for Switzerland and Liechtenstein is [docs/NOTICE-sfoe.md](docs/NOTICE-sfoe.md), published as `sfoe/NOTICE.md`. The daily workflow publishes these files and `LICENSE-DATA.md` with the data.
 
