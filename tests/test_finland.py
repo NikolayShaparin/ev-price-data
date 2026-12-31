@@ -252,6 +252,13 @@ class UseTest(FinlandTest):
         with patch.dict(finland.UNMARKED_TARIFFS_IN_USE, {"NO*ABC": "Another operator."}):
             self.assertIsNone(self.price(tariff(type=None)))
 
+    def test_operator_whose_prices_are_only_for_its_app(self):
+        with patch.dict(finland.APP_ONLY, {"FI*ABC": "Its page says so."}):
+            point = self.point(tariff())
+        self.assertEqual(((), "Esimerkki"), (point.tariffs, point.operator))
+        self.assertEqual({"tariff: of an operator whose prices are only for its app": 1}, self.problems)
+        self.assertEqual({"NO*AIM"}, set(finland.APP_ONLY))
+
     def test_no_operator_is_listed_yet(self):
         self.assertEqual({}, finland.UNMARKED_TARIFFS_IN_USE)
 
@@ -283,6 +290,50 @@ class UseTest(FinlandTest):
         self.assertIsNone(self.price(tariff(), other, connectors=connectors))
         self.assertEqual({"tariff: differs between the connectors of a point": 1}, self.problems)
         self.assertIsNone(self.price(tariff(), connectors=[CONNECTOR, CONNECTOR | {"tariffIds": None}]))
+
+
+class MixedUpTest(FinlandTest):
+    AC, DC = tariff(element(energy(0.2)), id="AC"), tariff(element(energy(0.3)), id="DC")
+
+    def prices(self, *chargers: tuple[str, str], tariffs: Any = (AC, DC), listed: bool = True) -> list[str | None]:
+        """The price of each charger, which is given by its current and the ID of its tariff."""
+        evses = [
+            EVSE
+            | {
+                "id": f"FI*ABC*E{number}",
+                "connectors": [
+                    CONNECTOR
+                    | {"powerType": "DC" if current == "DC" else "AC_3_PHASE", "tariffIds": [tariff_id]}
+                ],
+            }
+            for number, (current, tariff_id) in enumerate(chargers)
+        ]
+        with patch.dict(finland.ONE_PRICE_PER_CURRENT, {"FI*ABC": "Reason."} if listed else {}):
+            points = self.read([location(*evses)], tariffs)
+        found = [price_of(point, NOW, {}) for point in points]
+        return [None if f is None else str(f.prices[0].price) for f in found]
+
+    def test_tariff_of_the_other_current_gives_no_price(self):
+        usual = [("AC", "AC")] * 3 + [("DC", "DC")] * 3
+        self.assertEqual(
+            ["0.2510"] * 3 + ["0.3765"] * 3 + [None, None], self.prices(*usual, ("AC", "DC"), ("DC", "AC"))
+        )
+        self.assertEqual({"tariff: that of the other current": 2}, self.problems)
+
+    def test_other_operators_can_have_any_tariff(self):
+        usual = [("AC", "AC")] * 2 + [("DC", "DC")] * 2
+        self.assertEqual("0.2510", self.prices(*usual, ("DC", "AC"), listed=False)[-1])
+
+    def test_one_tariff_for_both_currents(self):
+        self.assertEqual(["0.2510"] * 3, self.prices(("AC", "AC"), ("AC", "AC"), ("DC", "AC")))
+
+    def test_a_third_tariff_is_used(self):
+        third = tariff(element(energy(0.4)), id="X")
+        chargers = [("AC", "AC")] * 2 + [("DC", "DC")] * 2 + [("DC", "X")]
+        self.assertEqual("0.5020", self.prices(*chargers, tariffs=(self.AC, self.DC, third))[-1])
+
+    def test_listed_operators(self):
+        self.assertEqual({"FI*LDL"}, set(finland.ONE_PRICE_PER_CURRENT))
 
 
 class TariffTest(FinlandTest):

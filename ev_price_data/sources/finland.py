@@ -6,9 +6,9 @@ written like `priceComponents` in place of `price_components`, and the locations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -28,6 +28,23 @@ UNMARKED_TARIFFS_IN_USE: dict[str, str] = {}
 
 About half of the tariffs have no type. By the definition of OCPI they are valid for all sessions, but
 here they can as well be prices for customers, so those of all other operators are not used."""
+
+APP_ONLY: dict[str, str] = {
+    "NO*AIM": (
+        "Aimo Charge says that charging takes its app and that only the app shows the prices"
+        " (https://www.aimopark.fi/en/aimo-charge/, read 2026-12-31)."
+    ),
+}
+"""Operators, by party, whose tariffs are not used although they are marked for ad-hoc payment, with the reason."""
+
+ONE_PRICE_PER_CURRENT: dict[str, str] = {
+    "FI*LDL": (
+        "Lidl has one tariff for AC and one for DC. At 4 of its sites, 3 DC points have the one for AC and 5 AC"
+        " points the one for DC (2026-12-31)."
+    ),
+}
+"""Operators, by party, with one tariff for AC and another one for DC, with the evidence.
+A point with the tariff that most points of the other current have is probably mixed up, so its price is unknown."""
 
 _PLAUSIBLE_KW = (1, 2000)
 # The source has only chargers in Finland, so a rough area is enough to find wrong positions.
@@ -92,9 +109,24 @@ def read_points(locations: Path, tariffs: Path, problems: Counter[str]) -> Itera
                 if previous is None or changed > previous[0]:
                     newest[point.matching_id] = changed, len(points)
             points.append(point)
-    for index, point in enumerate(points):
-        if point.matching_id is None or newest[point.matching_id][1] == index:
-            yield point
+    kept = [p for i, p in enumerate(points) if p.matching_id is None or newest[p.matching_id][1] == i]
+    yield from _without_mixed_up_tariffs(kept, problems)
+
+
+def _without_mixed_up_tariffs(points: Iterable[ChargingPoint], problems: Counter[str]) -> Iterator[ChargingPoint]:
+    """The points, without tariffs where an operator in `ONE_PRICE_PER_CURRENT` has those of AC and DC mixed up."""
+    points = list(points)
+    counts: dict[tuple[str | None, Current | None], Counter[tuple[RawTariff, ...]]] = defaultdict(Counter)
+    for point in points:
+        if point.party in ONE_PRICE_PER_CURRENT and point.tariffs:
+            counts[point.party, point.current][point.tariffs] += 1
+    usual = {key: found.most_common(1)[0][0] for key, found in counts.items()}
+    for point in points:
+        other = {Current.AC: Current.DC, Current.DC: Current.AC}.get(point.current)
+        if point.tariffs and point.tariffs == usual.get((point.party, other)) != usual[point.party, point.current]:
+            problems["tariff: that of the other current"] += 1
+            point = replace(point, tariffs=(_UNKNOWN_TARIFF,))
+        yield point
 
 
 def _read(path: Path) -> dict[str, Any]:
@@ -208,6 +240,8 @@ def _tariffs_of(
             tariff = tariffs.get((*owner, str(tariff_id)))
             if tariff is None:
                 problems["tariff: ID not in the file"] += 1
+            elif "*".join(owner) in APP_ONLY:
+                problems["tariff: of an operator whose prices are only for its app"] += 1
             elif tariff.tariff.use is TariffUse.UNSTATED and "*".join(owner) not in UNMARKED_TARIFFS_IN_USE:
                 problems["tariff: not marked for ad-hoc payment"] += 1
             else:
