@@ -28,7 +28,7 @@ _USER_AGENT = "ev-price-data/1.0"
 # Far more than a country of this size can have; a wrong total must not cause endless requests.
 _MAX_LOCATIONS = 100_000
 
-_CHECKED = date(2026, 12, 31)
+_CHECKED = date(2027, 1, 1)
 
 OPERATORS: dict[str, Operator] = {
     "LT*ELD": Operator(
@@ -51,9 +51,10 @@ OPERATORS: dict[str, Operator] = {
     ),
     "LT*IGN": Operator(
         _CHECKED,
-        "Ignitis. With 21% added, equal to its range of prices and its blocking fee (https://ignitison.lt/kainos)."
-        " Its lowest price for AC is not known yet.",
+        "Ignitis. With 21% added, within its range of prices and equal to its blocking fee, which it names for all"
+        " DC chargers (https://ignitison.lt/kainos). AC has no price, as the page names only a range.",
         {Current.DC: {45: Decimal("0.32"), 150: Decimal("0.39")}},
+        has_blocking_fee=True,
     ),
 }
 """Operators whose tariffs are used, by party."""

@@ -67,9 +67,10 @@ class ListedOperatorTest(unittest.TestCase):
                 self.assertEqual({}, self.problems)
 
     def test_tariff_of_another_party(self):
+        blocking = component("0.08", ComponentKind.IDLE, from_minute=15)
         for name, tariffs in (
             ("alone", [dated("0.40", party="LT*441", tax=Tax.NET)]),
-            ("beside an own one", [dated("0.40", party="LT*IGN"), dated("0.40", party="LT*441")]),
+            ("beside an own one", [dated("0.40", blocking, party="LT*IGN"), dated("0.40", party="LT*441")]),
         ):
             with self.subTest(name):
                 self.assertIsNone(self.price(*tariffs, party="LT*IGN"))
@@ -139,8 +140,20 @@ class ListedOperatorTest(unittest.TestCase):
             (22, Current.AC, "0.3872", False),
         ):
             with self.subTest((power_kw, current, net)):
-                found = self.price(dated(net, party="LT*IGN"), party="LT*IGN", current=current, power_kw=power_kw)
+                blocking = component("0.08", ComponentKind.IDLE, from_minute=15)
+                found = self.price(
+                    dated(net, blocking, party="LT*IGN"), party="LT*IGN", current=current, power_kw=power_kw
+                )
                 self.assertEqual(is_priced, found is not None)
+
+    def test_missing_blocking_fee(self):
+        """Ignitis names one for all its DC chargers, ESB is not marked so."""
+        free = component("0", ComponentKind.IDLE, from_minute=15)
+        for fees in ((), (free,)):
+            with self.subTest(len(fees)):
+                self.assertIsNone(self.price(dated("0.3872", *fees, party="LT*IGN"), party="LT*IGN"))
+                self.assertEqual({"tariff: without the blocking fee of the operator": 1}, self.problems)
+        self.assertIsNotNone(self.price(dated("0.78")))
 
     def test_only_listed_amounts(self):
         # With 21%: 0.3872, 0.4477, 0.4598 (0.46), 0.4840 (0.48), 0.4901 and 0.5082 (0.51).

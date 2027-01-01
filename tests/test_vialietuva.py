@@ -329,7 +329,8 @@ class PriceTest(VialietuvaTest):
 
 
 class IgnitisTest(VialietuvaTest):
-    OWN = tariff(element(energy("0.3900")), party="IGN", id="OWN", tax_included="NO")
+    BLOCKING = element({"type": "PARKING_TIME", "price": "4.9600", "step_size": 60}, min_duration=900)
+    OWN = tariff(element(energy("0.3900")), BLOCKING, party="IGN", id="OWN", tax_included="NO")
     OTHER = tariff(element(energy("0.3900")), party="441", id="OTHER")
 
     def ignitis(self, *ids: str, power: int = 150000) -> Decimal | None:
@@ -343,6 +344,11 @@ class IgnitisTest(VialietuvaTest):
         self.assertIsNone(self.ignitis("OTHER"))
         self.assertEqual({"tariff: of another party": 1}, self.problems)
 
+    def test_own_tariff_without_the_blocking_fee(self):
+        bare = tariff(element(energy("0.3900")), party="IGN")
+        self.assertIsNone(self.price(bare, party="IGN"))
+        self.assertEqual({"tariff: without the blocking fee of the operator": 1}, self.problems)
+
     def test_both_kinds_at_one_point(self):
         self.assertIsNone(self.ignitis("OWN", "OTHER"))
 
@@ -355,7 +361,7 @@ class IgnitisTest(VialietuvaTest):
 class OperatorTest(VialietuvaTest):
     def test_each_listed_operator(self):
         for party, price, expected in (("ELD", "0.3719", "0.4500"), ("008", "0.3400", "0.4114"),
-                                       ("LLT", "0.3600", "0.4356"), ("IGN", "0.3900", "0.4719")):
+                                       ("LLT", "0.3600", "0.4356")):
             with self.subTest(party):
                 found = self.simple_price(tariff(element(energy(price)), party=party), party=party)
                 self.assertEqual(Decimal(expected), found)

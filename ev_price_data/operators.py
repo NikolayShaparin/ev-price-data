@@ -31,6 +31,8 @@ class Operator:
     """If set, the only prices per kWh including VAT, in whole cents, that are published."""
     delayed_time_vat: Decimal | None = None
     """The VAT rate of prices for time that start after some time of the session, if it is not that of the country."""
+    has_blocking_fee: bool = False
+    """The operator names a blocking fee for all its points, so the price of a tariff without one is unknown."""
 
 
 def tariffs_of_listed_operator(
@@ -72,6 +74,8 @@ def tariffs_of_listed_operator(
             read = _as_net(tariff.tariff, operator, country)
             if not _is_published_price(read, operator, country, power_kw, current):
                 return _unknown("tariff: not a published price of the operator", problems)
+            if operator.has_blocking_fee and not _has_time_price(read):
+                return _unknown("tariff: without the blocking fee of the operator", problems)
             found[read] = tariff
         by_connector.append(found)
     common = ocpi.common_to_connectors(by_connector)
@@ -95,6 +99,10 @@ def _as_net(tariff: RawTariff, operator: Operator, country: str) -> RawTariff:
         for c in tariff.components
     )
     return replace(tariff, components=components, tax=Tax.NET)
+
+
+def _has_time_price(tariff: RawTariff) -> bool:
+    return any(c.kind in _TIME_KINDS and c.price != 0 for c in tariff.components)
 
 
 def _with_own_vat(component: PriceComponent, country: str, rate: Decimal) -> Decimal | None:

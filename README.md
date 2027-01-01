@@ -119,6 +119,7 @@ The tariffs have no mark for paying without a contract. So a point has a price o
 - All its tariffs belong to this operator, and its connectors have the same ones.
 - No tariff states that VAT is included, as the amounts of the listed operators are read as net. 9% are added in Ireland (23% to IONITY's blocking fee), 21% in Lithuania.
 - No price per kWh, with VAT and rounded to cents, is below the lowest one. For Eleport, only the amounts that its page lists count.
+- For Ignitis, the tariff has the blocking fee that its page names for all DC chargers.
 
 All other chargers are in the dataset without a price. The IDs of the points are not published, because no live status is requested with them. If a page of the Lithuanian locations cannot be read, the whole source counts as failed.
 

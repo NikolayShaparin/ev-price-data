@@ -21,7 +21,7 @@ PAGE_URL = "https://data.gov.ie/dataset/dxp-ocpi-api-service-ev-charging-infrast
 LOCATIONS_URL = "https://dxp.tii.ie/ocpi/static"
 TARIFFS_URL = "https://dxp.tii.ie/ocpi/tariffs"
 
-_CHECKED = date(2026, 12, 31)
+_CHECKED = date(2027, 1, 1)
 
 OPERATORS: dict[str, Operator] = {
     "IE*ESB": Operator(
