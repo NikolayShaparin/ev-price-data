@@ -612,8 +612,9 @@ class GermanyTest(unittest.TestCase):
             (0.5798, "Fastned", 300, "DC", "DE*FAS*E1", "0.6900"),
             (0.6018, "IONITY", 350, "DC", "DE*IOY*E1", "0.7200"),
             (0.6379, "IONITY", 350, "DC", "DE*IOY*E1", "0.7600"),
-            (0.4034, "Kaufland", 22, ac, "DE*KDL*E1", "0.4800"),
-            (0.4622, "Kaufland", 120, "DC", "DE*KDL*E1", "0.5500"),
+            (0.3866, "Kaufland", 22, ac, "DE*KDL*E1", "0.4601"),
+            (0.4454, "Kaufland", 120, "DC", "DE*KDL*E1", "0.5300"),
+            (0.4706, "Kaufland", 150, "DC", "DE*KDL*E1", "0.5600"),
             (0.4874, "Mer Germany", 22, ac, "DE*MER*E1", "0.5800"),
             (0.5798, "Mer Germany", 75, "DC", "DE*MER*E1", "0.6900"),
             (0.6639, "Mer Germany", 400, "DC", "DE*MER*E1", "0.7900"),
@@ -626,7 +627,7 @@ class GermanyTest(unittest.TestCase):
                 self.assertEqual(price, Decimal(gross))
 
     def test_ecomovement_price_that_differs_from_the_confirmed_one_is_unknown_and_counted(self) -> None:
-        problem = "point: price of Allego differs from the one confirmed on 2026-12-25"
+        problem = "point: price of Allego differs from the one confirmed on 2027-01-01"
         # 0.7699 and 0.75 are still within one cent of 0.76, but nothing below 0.76 is published.
         for net, gross in ((0.647, "0.7699"), (0.63026, "0.7600"), (0.6480, None), (0.6294, None), (0.42, None)):
             with self.subTest(net=net):
@@ -744,24 +745,24 @@ class GermanyTest(unittest.TestCase):
             "Allego", tariff("1", "datex2_ecomovement", elements=[{"price_components": [known]}, night])
         )
         self.assertEqual((germany._UNKNOWN_TARIFF,), point.tariffs)
-        self.assertEqual(self.problems["point: price of Allego differs from the one confirmed on 2026-12-25"], 1)
+        self.assertEqual(self.problems["point: price of Allego differs from the one confirmed on 2027-01-01"], 1)
 
     def test_end_of_a_confirmed_price_keeps_an_earlier_end(self) -> None:
+        change = datetime(2027, 1, 4, 23, tzinfo=UTC)
         for end, expected in (
             ("2026-12-28T00:00:00Z", datetime(2026, 12, 28, tzinfo=UTC)),
-            ("2027-03-01T00:00:00Z", datetime(2026, 12, 31, 23, tzinfo=UTC)),
-            (None, datetime(2026, 12, 31, 23, tzinfo=UTC)),
+            ("2027-03-01T00:00:00Z", change),
+            (None, change),
         ):
-            offer = tariff("1", "datex2_ecomovement", component(0.55, tax_included=True), end_date_time=end)
+            offer = tariff("1", "datex2_ecomovement", component(0.69, tax_included=True), end_date_time=end)
             with self.subTest(end=end):
-                self.assertEqual(self.one_point("Kaufland", offer).tariffs[0].valid_until, expected)
+                self.assertEqual(self.one_point("Fastned", offer).tariffs[0].valid_until, expected)
 
     def test_ecomovement_price_is_unknown_without_a_confirmed_one(self) -> None:
         for reason, operator, net, kw, evse_id in (
             ("operator not listed", "reev GmbH", 0.64, 150, "DE*ALL*E1"),
             ("operator not listed", "Aral pulse", 0.66387, 150, "DE*BPE*E1"),
             ("name only begins alike", "Allego Partner", 0.64, 150, "DE*ALL*E1"),
-            ("power class not listed", "Kaufland", 0.4622, 150, "DE*KDL*E1"),
             ("power class not listed", "TotalEnergies", 0.6639, 100, "DE*TCB*E1"),
             ("power class not listed", "Mer Germany", 0.4874, 49, "DE*MER*E1"),
             ("price of a customer", "TotalEnergies", 0.6639, 300, "DE*DES*E1"),
@@ -777,12 +778,54 @@ class GermanyTest(unittest.TestCase):
         self.assertIsNone(self.priced(0.55, "Allego", kw=150))
 
     def test_confirmed_price_ends_when_the_operator_changes_it(self) -> None:
-        before = datetime(2026, 12, 31, 22, 59, tzinfo=UTC)
-        after = datetime(2026, 12, 31, 23, tzinfo=UTC)
-        self.assertEqual(self.priced(0.4622, "Kaufland", kw=120, now=before), Decimal("0.5500"))
-        self.assertIsNone(self.priced(0.4622, "Kaufland", kw=120, now=after))
-        self.assertIsNone(self.priced(0.4454, "Kaufland", kw=120, now=after))
+        before = datetime(2027, 1, 4, 22, 59, tzinfo=UTC)
+        after = datetime(2027, 1, 4, 23, tzinfo=UTC)
+        self.assertEqual(self.priced(0.5798, "Fastned", now=before), Decimal("0.6900"))
+        self.assertIsNone(self.priced(0.5798, "Fastned", now=after))
         self.assertEqual(self.priced(0.64, "Allego", now=after), Decimal("0.7616"))
+
+    def test_announced_confirmed_price_applies_only_from_its_day(self) -> None:
+        change = datetime(2027, 1, 4, 23, tzinfo=UTC)
+        offer = tariff("1", "datex2_ecomovement", component(0.75, tax_included=True))
+        announced = self.one_point("Fastned", offer)
+        self.assertEqual(change, announced.tariffs[0].valid_from)
+        for now, start in ((datetime(2027, 1, 4, 22, 59, tzinfo=UTC), change), (change, None)):
+            result = price_of(announced, now, {})
+            assert result is not None
+            self.assertEqual([(Decimal("0.75"), start)], [(p.price, p.window.valid_from) for p in result.prices])
+
+    def test_old_and_announced_price_of_a_point_follow_each_other(self) -> None:
+        old = raw_tariff("0.69", use=TariffUse.AD_HOC)
+        new = replace(raw_tariff("0.75", use=TariffUse.AD_HOC), valid_from=datetime(2027, 1, 4, 23, tzinfo=UTC))
+        stated = point(
+            old,
+            new,
+            source="ocpdb",
+            sub_source="datex2_ecomovement",
+            operator="Fastned",
+            current=Current.DC,
+            power_kw=300,
+        )
+        [once] = with_current_rules([stated], Counter())
+        self.assertEqual([once], list(with_current_rules([once], Counter())))
+        for day, price in ((4, "0.69"), (5, "0.75")):
+            result = price_of(once, datetime(2027, 1, day, 12, tzinfo=UTC), {})
+            assert result is not None
+            self.assertEqual(Decimal(price), result.prices[0].price)
+
+    def test_confirmed_price_stated_only_for_days_with_another_price_is_unknown(self) -> None:
+        for amount, limits in (
+            (0.69, {"start_date_time": "2027-01-10T00:00:00Z"}),
+            (0.75, {"end_date_time": "2027-01-02T00:00:00Z"}),
+        ):
+            with self.subTest(amount=amount):
+                offer = tariff("1", "datex2_ecomovement", component(amount, tax_included=True), **limits)
+                self.assertIsNone(self.price(self.one_point("Fastned", offer)))
+
+    def test_former_prices_of_kaufland_are_unknown(self) -> None:
+        for net, kw, power_type in ((0.4034, 22, "AC_3_PHASE"), (0.4622, 120, "DC"), (0.4874, 150, "DC")):
+            with self.subTest(net=net):
+                self.assertIsNone(self.priced(net, "Kaufland", kw=kw, power_type=power_type))
 
     def test_other_sub_sources_need_no_confirmed_price(self) -> None:
         for source in ("datex2_enbw", "datex2_e_clearing_net"):

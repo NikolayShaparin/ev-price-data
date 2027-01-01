@@ -171,7 +171,7 @@ class _Announced(NamedTuple):
 # A tariff that states the old price ends on that day. Whatever other price the source states is used as usual.
 # The partners in Stadtwerke Stuttgart's network, such as the airport, have other names and prices of their own.
 _ANNOUNCED_CHANGES = (
-    # To 0.52 (AC) and 0.62 (DC), as read on 2026-12-26 in search results from the operator's page.
+    # To 0.52 (AC) and 0.62 (DC), as its page states (read on 2027-01-01).
     _Announced("Stadtwerke Stuttgart GmbH", Current.AC, Decimal("0.49"), date(2027, 1, 1)),
     _Announced("Stadtwerke Stuttgart GmbH", Current.DC, Decimal("0.59"), date(2027, 1, 1)),
 )
@@ -195,12 +195,16 @@ class _Confirmed(NamedTuple):
     """Start of the normalised EVSE ID, if the price is not confirmed for all points of the operator."""
     until: date | None = None
     """The first local day on which the price is no longer valid, if known."""
+    since: date | None = None
+    """The first local day on which the price is valid, if it is announced and not valid yet."""
 
 
 _CONFIRMED_SUB_SOURCE = "datex2_ecomovement"
 _CONFIRMED_TOLERANCE = Decimal("0.01")
 _WITHOUT_CONTRACT = (TariffUse.AD_HOC, TariffUse.UNSTATED)
-_CHECKED = date(2026, 12, 25)
+_CHECKED = date(2027, 1, 1)
+_CHECKED_BEFORE = date(2026, 12, 25)
+"""For prices that the operator's page did not state any more, or not completely, at `_CHECKED`."""
 DIFFERS_FROM_CONFIRMED = "differs from the one confirmed"
 """Part of the problem that counts the prices for which `_CONFIRMED_PRICES` may need a new check."""
 
@@ -208,6 +212,7 @@ DIFFERS_FROM_CONFIRMED = "differs from the one confirmed"
 # charge without a contract. If the price of a point differs from the one here, it is unknown and counted.
 # Compare it with the operator's page then, and correct the row only if the operator confirms the new price.
 # If the source is lower by no more than the tolerance, the price here is published.
+# Of several rows for the same point, each tariff uses the first one that has its price, for as long as that is valid.
 #
 # Left out although the amounts were found: Vattenfall DC, where 0.39 is an offer until 2026-12-31 at some
 # sites only, and ORLEN, whose minimum of 3.45 EUR per session is missing in the source.
@@ -217,19 +222,22 @@ _CONFIRMED_PRICES = (
     _Confirmed("Allego", _CHECKED, Current.DC, (Decimal("0.76"),), from_kw=51),
     _Confirmed("E-Werk Mittelbaden", _CHECKED, Current.AC, (Decimal("0.476"),)),
     _Confirmed("E-Werk Mittelbaden", _CHECKED, Current.DC, (Decimal("0.65"),)),
-    _Confirmed("Fastned", _CHECKED, None, (Decimal("0.69"),)),
+    # https://www.fastnedcharging.com/de/laden/tarife announces the new price for 2027-01-05.
+    _Confirmed("Fastned", _CHECKED, None, (Decimal("0.69"),), until=date(2027, 1, 5)),
+    _Confirmed("Fastned", _CHECKED, None, (Decimal("0.75"),), since=date(2027, 1, 5)),
     # The price depends on the site. It is published although the operator's page mentions a fee for blocking
     # from 0.10 EUR/min after 60 minutes that the source lacks and that may not apply in Germany. The app says so.
-    _Confirmed("IONITY", _CHECKED, Current.DC, (Decimal("0.72"), Decimal("0.76"))),
-    # Announced to fall on 2027-01-01. The new prices are not confirmed yet.
-    _Confirmed("Kaufland", _CHECKED, Current.AC, (Decimal("0.48"),), until=date(2027, 1, 1)),
-    _Confirmed("Kaufland", _CHECKED, Current.DC, (Decimal("0.55"),), below_kw=150, until=date(2027, 1, 1)),
+    _Confirmed("IONITY", _CHECKED_BEFORE, Current.DC, (Decimal("0.72"), Decimal("0.76"))),
+    # Since 2027-01-01, from https://filiale.kaufland.de/service/e-ladestationen.html.
+    _Confirmed("Kaufland", _CHECKED, Current.AC, (Decimal("0.46"),)),
+    _Confirmed("Kaufland", _CHECKED, Current.DC, (Decimal("0.53"),), below_kw=150),
+    _Confirmed("Kaufland", _CHECKED, Current.DC, (Decimal("0.56"),), from_kw=150),
     _Confirmed("Mer Germany", _CHECKED, Current.AC, (Decimal("0.58"),), below_kw=50),
     _Confirmed("Mer Germany", _CHECKED, Current.DC, (Decimal("0.69"),), from_kw=50, below_kw=76),
     _Confirmed("Mer Germany", _CHECKED, Current.DC, (Decimal("0.79"),), from_kw=76),
     # Points with other prefixes are mostly at customers, who can have other prices.
-    _Confirmed("TotalEnergies", _CHECKED, Current.DC, (Decimal("0.59"),), below_kw=51, prefix="DETCB"),
-    _Confirmed("TotalEnergies", _CHECKED, Current.DC, (Decimal("0.79"),), from_kw=150, prefix="DETCB"),
+    _Confirmed("TotalEnergies", _CHECKED_BEFORE, Current.DC, (Decimal("0.59"),), below_kw=51, prefix="DETCB"),
+    _Confirmed("TotalEnergies", _CHECKED_BEFORE, Current.DC, (Decimal("0.79"),), from_kw=150, prefix="DETCB"),
     _Confirmed("Vattenfall InCharge", _CHECKED, Current.AC, (Decimal("0.47"),)),
 )
 
@@ -811,28 +819,42 @@ def _with_confirmed_price(point: ChargingPoint, problems: Counter[str]) -> Charg
 
     A price that is slightly lower than the confirmed one is replaced by it. Every price per kWh counts, including those that apply only at certain times or from a later date.
     """
-    amounts = _energy_amounts(point)
-    if not amounts:
+    if not _energy_amounts(point):
         return point
-    confirmed = _confirmed_for(point)
-    if confirmed is None:
+    rows = _confirmed_for(point)
+    if not rows:
         problems["point: price not confirmed by the operator"] += 1
-    elif not all(
-        amount is not None and any(abs(amount - price) <= _CONFIRMED_TOLERANCE for price in confirmed.prices)
-        for amount in amounts
-    ):
-        problems[f"point: price of {confirmed.operator} {DIFFERS_FROM_CONFIRMED} on {confirmed.checked}"] += 1
-    elif confirmed.until is None:
-        return _not_below(confirmed.prices, point)
-    else:
-        problems[f"point: price of {confirmed.operator} confirmed only until {confirmed.until}"] += 1
-        # A limit and not a check of today's date, because an earlier result can be published later.
-        end = datetime.combine(confirmed.until, day_time(), ZoneInfo(point.time_zone))
-        point = _not_below(confirmed.prices, point)
-        return replace(
-            point, tariffs=tuple(replace(t, valid_until=_earlier(t.valid_until, end)) for t in point.tariffs)
-        )
-    return replace(point, tariffs=(_UNKNOWN_TARIFF,))
+        return replace(point, tariffs=(_UNKNOWN_TARIFF,))
+    tariffs = []
+    limits: set[str] = set()
+    for tariff in point.tariffs:
+        amounts = _energy_amounts(replace(point, tariffs=(tariff,)))
+        if not amounts and tariff.use in _WITHOUT_CONTRACT:
+            amounts = {None for c in tariff.components if c.kind is ComponentKind.ENERGY}
+        if not amounts:
+            tariffs.append(tariff)
+            continue
+        row = next((row for row in rows if all(_is_confirmed(amount, row) for amount in amounts)), None)
+        if row is None:
+            problems[f"point: price of {rows[0].operator} {DIFFERS_FROM_CONFIRMED} on {rows[0].checked}"] += 1
+            return replace(point, tariffs=(_UNKNOWN_TARIFF,))
+        # Limits and not a check of today's date, because an earlier result can be published later.
+        zone = ZoneInfo(point.time_zone)
+        if row.until is not None:
+            limits.add(f"point: price of {row.operator} confirmed only until {row.until}")
+            end = datetime.combine(row.until, day_time(), zone)
+            tariff = replace(tariff, valid_until=_earlier(tariff.valid_until, end))
+        if row.since is not None:
+            limits.add(f"point: price of {row.operator} confirmed only from {row.since}")
+            tariff = replace(tariff, valid_from=_later(tariff.valid_from, datetime.combine(row.since, day_time(), zone)))
+        [tariff] = _not_below(row.prices, replace(point, tariffs=(tariff,))).tariffs
+        tariffs.append(tariff)
+    problems.update(limits)
+    return replace(point, tariffs=tuple(tariffs))
+
+
+def _is_confirmed(amount: Decimal | None, row: _Confirmed) -> bool:
+    return amount is not None and any(abs(amount - price) <= _CONFIRMED_TOLERANCE for price in row.prices)
 
 
 def _not_below(prices: Sequence[Decimal], point: ChargingPoint) -> ChargingPoint:
@@ -854,18 +876,17 @@ def _not_below(prices: Sequence[Decimal], point: ChargingPoint) -> ChargingPoint
     )
 
 
-def _confirmed_for(point: ChargingPoint) -> _Confirmed | None:
+def _confirmed_for(point: ChargingPoint) -> list[_Confirmed]:
     name = (point.operator or "").casefold()
-    for confirmed in _CONFIRMED_PRICES:
-        if (
-            name == confirmed.operator.casefold()
-            and confirmed.current in (None, point.current)
-            and point.power_kw is not None
-            and confirmed.from_kw <= point.power_kw < confirmed.below_kw
-            and (point.matching_id or "").startswith(confirmed.prefix)
-        ):
-            return confirmed
-    return None
+    return [
+        confirmed
+        for confirmed in _CONFIRMED_PRICES
+        if name == confirmed.operator.casefold()
+        and confirmed.current in (None, point.current)
+        and point.power_kw is not None
+        and confirmed.from_kw <= point.power_kw < confirmed.below_kw
+        and (point.matching_id or "").startswith(confirmed.prefix)
+    ]
 
 
 def _energy_amounts(point: ChargingPoint) -> set[Decimal | None]:
