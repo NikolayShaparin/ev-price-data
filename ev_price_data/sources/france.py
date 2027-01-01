@@ -91,6 +91,9 @@ _EBORN_MEDIUM_PRICE = Decimal("0.573")
 # From its terms of use, which the source lacks. They also say that all prices are indexed on every 1 January.
 _EBORN_MINIMUM = PriceComponent(ComponentKind.MINIMUM, Decimal("0.50"), tax=Tax.GROSS)
 _EBORN_NEXT_INDEXATION = date(2027, 1, 1)
+_EBORN_OLD_PRICES_END = date(2027, 2, 1)
+"""The first day without the prices from before the indexation. On 2027-01-01 the operator's page still stated them and
+no new ones, and those of 2026 applied only from 2026-03-02. Read the page again before moving this day."""
 _PRECISION = Decimal("0.0001")
 
 
@@ -181,11 +184,12 @@ def with_current_rules(points: Iterable[ChargingPoint], problems: Counter[str]) 
 def _with_eborn_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingPoint:
     """The point with the current prices of eborn, its minimum per session and the end of the older prices.
 
-    A tariff last updated before the next indexation is valid only until then. A later one is used as stated,
+    A tariff last updated before the indexation ends on `_EBORN_OLD_PRICES_END`. A later one is used as stated,
     except for the older prices: the source may have published the unchanged tariff again.
     """
     # A limit and not a check of today's date, because an earlier result can be published later.
     indexation = datetime.combine(_EBORN_NEXT_INDEXATION, time(), ZoneInfo(point.time_zone))
+    last_end = datetime.combine(_EBORN_OLD_PRICES_END, time(), ZoneInfo(point.time_zone))
     reasons: set[str] = set()
     tariffs = []
     for tariff in point.tariffs:
@@ -195,13 +199,13 @@ def _with_eborn_rules(point: ChargingPoint, problems: Counter[str]) -> ChargingP
         tariff = _with_eborn_prices(point, tariff, is_old, reasons)
         if is_old:
             if tariff.valid_from is not None and tariff.valid_from >= indexation:
-                # Ending it before its start would make the earlier prices unknown too.
+                # Announced before the indexation, so the amount may be from before it as well.
                 changed = _without_energy_prices(tariff)
             else:
-                end = min(tariff.valid_until or indexation, indexation)
+                end = min(tariff.valid_until or last_end, last_end)
                 changed = replace(tariff, valid_until=end)
             if changed != tariff:
-                reasons.add(f"point: price of eborn from before {_EBORN_NEXT_INDEXATION} ends on that day")
+                reasons.add(f"point: price of eborn from before {_EBORN_NEXT_INDEXATION} ends on {_EBORN_OLD_PRICES_END}")
                 tariff = changed
         # A minimum of 0 stands for a missing one. One with an unknown price stays, and so does the doubt.
         has_minimum = any(c.kind is ComponentKind.MINIMUM and c.price != 0 for c in tariff.components)

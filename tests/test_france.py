@@ -508,7 +508,7 @@ class UnmarkedTariffTest(FranceTest):
 
 
 PARIS = ZoneInfo("Europe/Paris")
-NEW_YEAR = datetime(2027, 1, 1, tzinfo=PARIS)
+OLD_PRICES_END = datetime(2027, 2, 1, tzinfo=PARIS)
 EBORN = "FREBNE1"
 MINIMUM = PriceComponent(ComponentKind.MINIMUM, Decimal("0.50"), tax=Tax.GROSS)
 # The amounts without VAT that the source states.
@@ -558,12 +558,12 @@ class EbornTest(FranceTest):
     def test_free_charging_has_no_minimum(self):
         self.assertNotIn(MINIMUM, self.eborn(0).tariffs[0].components)
 
-    def test_older_price_is_unknown_from_new_year_in_local_time(self):
+    def test_price_from_before_new_year_is_unknown_from_february_in_local_time(self):
         for price, power in ((OLD_SLOW, "22"), (OLD_MEDIUM, "50"), (FAST, "120")):
             point = self.eborn(price, power)
-            self.assertIsNotNone(price_of(point, datetime(2026, 12, 31, 22, 59, tzinfo=UTC), {}))
-            self.assertIsNone(price_of(point, datetime(2026, 12, 31, 23, tzinfo=UTC), {}))
-        self.assertEqual(NEW_YEAR, price_of(point, NOW, {}).prices[0].window.valid_until)
+            self.assertIsNotNone(price_of(point, datetime(2027, 1, 31, 22, 59, tzinfo=UTC), {}))
+            self.assertIsNone(price_of(point, datetime(2027, 1, 31, 23, tzinfo=UTC), {}))
+        self.assertEqual(OLD_PRICES_END, price_of(point, NOW, {}).prices[0].window.valid_until)
 
     def test_tariff_updated_after_new_year_is_used_as_stated(self):
         point = self.eborn(0.4, start="2027-01-02")
@@ -602,7 +602,7 @@ class EbornTest(FranceTest):
         self.assertIsNone(self.point(row, id_pdc_itinerance=EBORN).tariffs[0].valid_until)
         row = tariff_row(element(energy(FAST)), ids=(EBORN,), last_updated="2026-12-31T22:59:00Z")
         row["start"] = "2026-12-31 22:59:00+00:00"
-        self.assertEqual(NEW_YEAR, self.point(row, id_pdc_itinerance=EBORN).tariffs[0].valid_until)
+        self.assertEqual(OLD_PRICES_END, self.point(row, id_pdc_itinerance=EBORN).tariffs[0].valid_until)
 
     def test_price_announced_before_new_year_keeps_the_current_one_until_then(self):
         rows = [
